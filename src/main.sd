@@ -1,0 +1,2785 @@
+//! Usher edge: one process, one listener per configured port, one
+//! task per client connection. The app keeps only the loop, the
+//! config syntax and the admin surface; every reusable protocol
+//! piece lives in `seed-libs` (proxy, tls, http2, quic/http3, ws,
+//! acme, httpcache, ratelimit, io). See `docs/SPECS.md` for the
+//! contract and `PLANO-USHER.md` for the phase record.
+
+// The edge: one process, one listener, one task per client connection.
+//
+//   edge <port> <config> <snapshot> <ready-file>
+//
+// SIGHUP re-reads the config; an invalid file is refused and the old routes
+// stay in the snapshot. Each connection task reads the snapshot when it
+// starts, so a reload never changes the routes under a request that is already
+// being served. SIGTERM stops accepting and drains: main returns, and the
+// runtime joins the connection tasks before the process exits.
+//
+// The snapshot file exists because a task may only take scalars and `file` as
+// arguments - a config struct cannot cross the task boundary - and because a
+// task cannot read a mutable global. Writing only validated text keeps the
+// snapshot always parseable.
+import "std.os";
+import "../../../seed-libs/io/src/io.sd";
+import "../../../seed-libs/sync/src/sync.sd";
+import "../../../seed-libs/net/src/net.sd";
+import "../../../seed-libs/proxy/src/proxy.sd";
+import "../../../seed-libs/ratelimit/src/ratelimit.sd";
+import "../../../seed-libs/ws/src/ws.sd";
+import "../../../seed-libs/httpcache/src/httpcache.sd";
+import "../../../seed-libs/tls/src/tls.sd";
+import "../../../seed-libs/x509/src/x509.sd";
+import "../../../seed-libs/asn1/src/asn1.sd";
+import "../../../seed-libs/acme/src/acme.sd";
+import "../../../seed-libs/http2/src/http2.sd";
+import "../../../seed-libs/quic/src/conn.sd";
+import "../../../seed-libs/crypto/src/crypto.sd";
+import "../../../seed-libs/http3/src/http3.sd";
+import "../../../seed-libs/json/src/json.sd";
+import "../../../seed-libs/fs/src/fs.sd";
+
+const SIG_TOKEN = 1000000;
+const USHER_QUIC_DGRAM = 1452;
+
+// 1-RTT key-update initiation policy for the HTTP/3 edge: rotate the
+// sending generation after this many bytes sent, or this many
+// milliseconds since the last rotation, whichever comes first (only
+// once keys are ready, idle and fully ACKed). Receive-side rotation
+// for peer-initiated updates is always on in the driver.
+const USHER_QUIC_KEY_UPDATE_BYTES = 1048576;
+const USHER_QUIC_KEY_UPDATE_MS = 60000;
+
+fn address_of(ip: string) -> bytes {
+  let out = buffer(4);
+  let part = 0;
+  let value = 0;
+  let i = 0;
+  while i < len(ip) {
+    let c = byte_at(ip, i);
+    if c == 46 {
+      out[part] = value;
+      part = part + 1;
+      value = 0;
+    } else {
+      value = value * 10 + c - 48;
+    }
+    i = i + 1;
+  }
+  out[part] = value;
+  return out;
+}
+
+fn is_v6_addr(ip: string) -> bool {
+  let i = 0;
+  while i < len(ip) {
+    if byte_at(ip, i) == 58 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn address_of6(ip: string) -> bytes {
+  let out = buffer(16);
+  match net_ipv6_parse(ip) {
+    Result.Ok(groups) => {
+      let tmp = net_ipv6_octets(ref groups);
+      let i = 0;
+      while i < 16 { out[i] = tmp[i]; i = i + 1; }
+    }
+    Result.Err(e) => { die("usher: bad IPv6 address: " + e); }
+  }
+  return out;
+}
+
+fn usher_ip6_text(raw: string, off: int) -> string {
+  let groups = List[int](8);
+  let i = 0;
+  while i < 8 {
+    push(ref groups,
+         byte_at(raw, off + i * 2) * 256 + byte_at(raw, off + i * 2 + 1));
+    i = i + 1;
+  }
+  return net_ipv6_format(ref groups);
+}
+
+fn reply(ref socket: file, status: int, reason: string) -> int {
+  match http_write_all(ref socket,
+    "HTTP/1.1 " + str(status) + " " + reason + "\r\nContent-Length: 0\r\n" +
+    "Connection: close\r\n\r\n") {
+    Result.Ok(wrote) => { return 0; }
+    Result.Err(error) => { return 1; }
+  }
+}
+
+fn reply_429(ref c: file, retry_ms: int) -> int {
+  let secs = (retry_ms + 999) / 1000;
+  if secs < 1 { secs = 1; }
+  match http_write_all(ref c, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: " + str(secs) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") {
+    Result.Ok(wrote) => { return 0; }
+    Result.Err(error) => { return 1; }
+  }
+}
+
+fn reply_401(ref c: file) -> int {
+  match http_write_all(ref c, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") {
+    Result.Ok(wrote) => { return 0; }
+    Result.Err(error) => { return 1; }
+  }
+}
+
+fn usher_starts_bearer(s: string) -> bool {
+  if len(s) < 7 { return false; }
+  let want = "bearer ";
+  let i = 0;
+  while i < 7 {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    if c != byte_at(want, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn cors_preflight_reply(ref c: file, req: HttpRequest,
+                        cors: CorsConfig) -> int {
+  let acao = proxy_cors_allow_origin(req, cors);
+  let methods = cors.methods;
+  if methods == "" { methods = "GET,POST,PUT,PATCH,DELETE,OPTIONS"; }
+  let allow_headers = cors.headers;
+  if allow_headers == "" {
+    allow_headers = http_header_value(req.headers,
+                                      "access-control-request-headers");
+  }
+  let out = "HTTP/1.1 204 No Content\r\n";
+  if acao != "" {
+    out = out + "Access-Control-Allow-Origin: " + acao + "\r\n";
+    out = out + "Access-Control-Allow-Methods: " + methods + "\r\n";
+    if allow_headers != "" {
+      out = out + "Access-Control-Allow-Headers: " + allow_headers + "\r\n";
+    }
+    if cors.credentials {
+      out = out + "Access-Control-Allow-Credentials: true\r\n";
+    }
+    if cors.max_age > 0 {
+      out = out + "Access-Control-Max-Age: " + str(cors.max_age) + "\r\n";
+    }
+    out = out + "Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n";
+  }
+  out = out + "Content-Length: 0\r\nConnection: close\r\n\r\n";
+  match http_write_all(ref c, out) {
+    Result.Ok(sent) => { return sent; }
+    Result.Err(error) => { return 0; }
+  }
+}
+
+fn usher_log(page: int, started: int, client_ip: string, method: string,
+             target: string, status: int, upstream: string, bytes_out: int,
+             error: string) {
+  proxy_metrics_shared_record(page, status, bytes_out,
+                              error != "" && status >= 500 && upstream != "-");
+  io_eprintln(proxy_access_log_line(clock_epoch_ms(), client_ip, method,
+                                   target, status,
+                                   clock_monotonic_ms() - started,
+                                   upstream, bytes_out, error));
+}
+
+fn usher_health(ref c: file, client_ip: string, method: string,
+                target: string, started: int, page: int) -> bool {
+  let health = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n";
+  match http_write_all(ref c, health) {
+    Result.Ok(wrote) => {
+      usher_log(page, started, client_ip, method, target, 200, "-", len(health), "");
+      return true;
+    }
+    Result.Err(error) => { return false; }
+  }
+}
+
+// ------------------------------------------------------------ TLS edge
+// One certificate per TLS listener (SNI/multi-cert is later). The session
+// is fd-driven, so a TLS connection is served by a pump task moving bytes
+// between the encrypted socket and one end of a loopback pair, while the
+// other end runs the ordinary plaintext serve_conn unchanged: routing,
+// proxying, statics and the websocket tunnel all keep working over TLS
+// without the proxy knowing a cipher exists.
+
+
+fn usher_scalar_copy(der: bytes, at: int, n: int, ref secret: bytes) -> bool {
+  if n != 32 { return false; }
+  let nz = false;
+  let i = 0;
+  while i < 32 {
+    secret[i] = der[at + i];
+    if der[at + i] != 0 { nz = true; }
+    i = i + 1;
+  }
+  return nz;
+}
+
+// The 32-byte P-256 scalar out of a SEC1 ECPrivateKey, or out of the
+// OCTET STRING inside a PKCS#8 PrivateKeyInfo. Anything else is refused.
+fn usher_ec_scalar(der: bytes, dlen: int, ref secret: bytes) -> bool {
+  let pos = 0;
+  let tag = 0;
+  let val = 0;
+  let vlen = 0;
+  let end = 0;
+  if !der_enter(ref der, ref pos, ref val, ref vlen, ref end) { return false; }
+  if end > dlen { return false; }
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != 2 { return false; }
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag == 4 {
+    return usher_scalar_copy(der, val, vlen, ref secret);
+  }
+  if tag != 48 { return false; }
+  if !der_read(ref der, ref pos, ref tag, ref val, ref vlen) { return false; }
+  if tag != 4 { return false; }
+  let ipos = val;
+  let iend = 0;
+  if !der_enter(ref der, ref ipos, ref val, ref vlen, ref iend) { return false; }
+  if iend > pos + 0 && iend > dlen { return false; }
+  let itag = 0;
+  let ival = 0;
+  let ivlen = 0;
+  if !der_read(ref der, ref ipos, ref itag, ref ival, ref ivlen) { return false; }
+  if itag != 2 { return false; }
+  if !der_read(ref der, ref ipos, ref itag, ref ival, ref ivlen) { return false; }
+  if itag != 4 { return false; }
+  return usher_scalar_copy(der, ival, ivlen, ref secret);
+}
+
+// Certificate DER into cert_der[0..cert_len], P-256 scalar into secret.
+// A mismatched pair is only caught by the client's CertificateVerify
+// check; both halves are at least shown to parse here.
+fn usher_tls_material(cert_path: string, key_path: string,
+                      ref cert_der: bytes, ref cert_len: int,
+                      ref secret: bytes) -> bool {
+  if !file_exists(cert_path) || !file_exists(key_path) { return false; }
+  let cn = x509_pem_der(read_file(cert_path), ref cert_der);
+  if cn < 32 || cn > len(cert_der) { return false; }
+  cert_len = cn;
+  let kder = buffer(8192);
+  let kn = x509_pem_der(read_file(key_path), ref kder);
+  if kn < 32 { return false; }
+  return usher_ec_scalar(kder, kn, ref secret);
+}
+
+fn usher_tls_pump(ref s: bytes, client: file, pump_end: file) -> int {
+  let c = client;
+  let pe = pump_end;
+  let client_fd = 0;
+  unsafe { client_fd = file_fd(c); }
+  let ext_fd = 0;
+  unsafe { ext_fd = file_fd(pe); }
+  io_set_nonblock(ext_fd);
+  let ep = io_epoll_new();
+  io_epoll_add(ep, client_fd, true, false, 1);
+  io_epoll_add(ep, ext_fd, true, false, 2);
+  let evs = buffer(12 * 4);
+  let tmp = buffer(16384);
+  let down = buffer(65536);
+  let down_len = 0;
+  let down_off = 0;
+  let up = buffer(65536);
+  let up_len = 0;
+  let up_off = 0;
+  let client_eof = false;
+  let ext_eof = false;
+  let ext_shutdown = false;
+  let idle_ms = 0;
+  let done = false;
+  while !done {
+    let progress = false;
+    if down_off < down_len {
+      let w = io_write_from(ext_fd, ref down, down_off, down_len - down_off);
+      if w > 0 {
+        down_off = down_off + w;
+        progress = true;
+        if down_off >= down_len { down_off = 0; down_len = 0; }
+      } else if w < 0 && !io_would_block(w) {
+        ext_eof = true;
+      }
+    }
+    if !client_eof {
+      if down_off > 0 && down_len + 16384 > len(down) {
+        let mv = 0;
+        while mv < down_len - down_off {
+          down[mv] = down[down_off + mv];
+          mv = mv + 1;
+        }
+        down_len = down_len - down_off;
+        down_off = 0;
+      }
+      if down_len + 16384 <= len(down) {
+        let n = tls_read_now(ref s, ref tmp, 0, 16384);
+        if n > 0 {
+          let ci = 0;
+          while ci < n {
+            down[down_len + ci] = tmp[ci];
+            ci = ci + 1;
+          }
+          down_len = down_len + n;
+          progress = true;
+        } else {
+          let rc = tls_last_rc(ref s);
+          if rc == 0 - 3 || rc == 0 - 1 {
+            client_eof = true;
+            if rc == 0 - 1 {
+              io_eprintln("usher: tls read: " + tls_error(ref s));
+            }
+          }
+        }
+      }
+    }
+    if !ext_eof {
+      if up_off > 0 && up_len + 16384 > len(up) {
+        let mv2 = 0;
+        while mv2 < up_len - up_off {
+          up[mv2] = up[up_off + mv2];
+          mv2 = mv2 + 1;
+        }
+        up_len = up_len - up_off;
+        up_off = 0;
+      }
+      if up_len + 16384 <= len(up) {
+        let nr = io_read_into(ext_fd, ref up, up_len, 16384);
+        if nr > 0 {
+          up_len = up_len + nr;
+          progress = true;
+        } else if nr == 0 || (nr < 0 && !io_would_block(nr)) {
+          ext_eof = true;
+        }
+      }
+    }
+    if up_off < up_len {
+      let taken = tls_write_now(ref s, ref up, up_off, up_len - up_off);
+      if taken > 0 {
+        up_off = up_off + taken;
+        progress = true;
+        if up_off >= up_len { up_off = 0; up_len = 0; }
+      } else if taken < 0 {
+        ext_eof = true;
+      }
+    }
+    if tls_write_pending(ref s) > 0 {
+      let before = tls_write_pending(ref s);
+      tls_write_now(ref s, ref up, 0, 0);
+      if tls_write_pending(ref s) < before { progress = true; }
+    }
+    if client_eof && down_off >= down_len && !ext_shutdown {
+      io_shutdown_write(ext_fd);
+      ext_shutdown = true;
+    }
+    if ext_eof && up_off >= up_len && tls_write_pending(ref s) == 0 {
+      done = true;
+    }
+    if client_eof && down_off >= down_len && ext_eof && up_off >= up_len {
+      done = true;
+    }
+    if !done {
+      if progress {
+        idle_ms = 0;
+      } else {
+        idle_ms = idle_ms + 100;
+        if idle_ms > 60000 { done = true; }
+      }
+      if !done {
+        let cw = tls_write_pending(ref s) > 0;
+        io_epoll_mod(ep, client_fd, !client_eof, cw, 1);
+        io_epoll_mod(ep, ext_fd, !ext_eof, down_off < down_len, 2);
+        let nev = io_epoll_wait(ep, ref evs, 4, 100);
+        let ev = 0;
+        while ev < nev {
+          let bits = io_event_ready(ref evs, ev);
+          let tok = io_event_token(ref evs, ev);
+          if tok == 2 && io_is_hup(bits) { ext_eof = true; }
+          ev = ev + 1;
+        }
+      }
+    }
+  }
+  tls_close(ref s);
+  close(c);
+  close(pe);
+  io_epoll_del(ep, client_fd);
+  io_epoll_del(ep, ext_fd);
+  io_close(ep);
+  return 0;
+}
+
+// Handshake + pump for one TLS connection. The plaintext end of the
+// loopback pair was already handed to serve_conn by the accept loop
+// (a task may not spawn: the pair is made there, before both spawns).
+fn serve_tls_conn(client: file, snapshot: string, pump_end: file) -> int {
+  let c = client;
+  let pe = pump_end;
+  let fd = 0;
+  unsafe { fd = file_fd(c); }
+  let pe_fd = 0;
+  unsafe { pe_fd = file_fd(pe); }
+  let cfg = proxy_config_load(snapshot);
+  if !cfg.valid || cfg.tls_port == 0 {
+    io_eprintln("usher: tls accept without a listen_tls");
+    close(c);
+    close(pe);
+    return 1;
+  }
+  let cert_full = buffer(65536);
+  let cert_len = 0;
+  let secret = buffer(32);
+  if !usher_tls_material(cfg.tls_cert, cfg.tls_key, ref cert_full,
+                         ref cert_len, ref secret) {
+    io_eprintln("usher: tls certificate/key load failed");
+    close(c);
+    close(pe);
+    return 1;
+  }
+  let cert_der = cert_full[0 .. cert_len];
+  let s = tls_new();
+  let rc = tls_server_handshake(ref s, fd, cert_der, secret, 10000);
+  if rc != 0 {
+    io_eprintln("usher: tls handshake failed: " + tls_error(ref s));
+    close(c);
+    close(pe);
+    return 1;
+  }
+  if tls_server_alpn(ref s) == "h2" {
+    // HTTP/2 runs directly on the TLS session; streams are translated
+    // to HTTP/1.1 onto the same loopback pair the pump would have fed.
+    let h2rc = http2_serve_tls(ref s, fd, ref pe, cfg.max_body);
+    tls_close(ref s);
+    close(c);
+    close(pe);
+    return h2rc;
+  }
+  // The pump owns both descriptors from here: it closes the client
+  // socket and the pump end when the exchange is over.
+  return usher_tls_pump(ref s, c, pe);
+}
+
+// ------------------------------------------------------------------ UDP / HTTP-3 edge
+// Multiple QUIC connections coexist: the accept loop keeps the public UDP
+// listener open, receives every datagram, and routes it by peer address to a
+// per-connection task through connected loopback relay sockets. Each task
+// sends batched packets to the relay; the loop forwards them to the public
+// peer with UDP GSO. Requests are translated to HTTP/1.1 onto a loopback pair and run
+// through the ordinary serve_conn in-task (sequential), so routing,
+// proxying, statics, auth, rate limits and the access log all apply
+// unchanged. shortcut: the h1 response waits in the pair socket
+// buffer while serve_conn runs, so very large responses can stall
+// against the loopback buffer; upgrade path is a spawned serve_conn
+// per request once a spawnable pair hand-off exists.
+
+fn usher_lower(s: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(s) {
+    let c = byte_at(s, i);
+    if c >= 65 && c <= 90 { c = c + 32; }
+    out = out + str(rune(c));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn usher_is_hop_header(name: string) -> bool {
+  let n = usher_lower(name);
+  return n == "connection" || n == "keep-alive" ||
+         n == "proxy-connection" || n == "transfer-encoding" ||
+         n == "upgrade" || n == "te" || n == "trailer" ||
+         n == "proxy-authorization" || n == "proxy-authenticate";
+}
+
+// Parses an HTTP/1.1 header block string into parallel name/value
+// lists, dropping hop-by-hop fields. Content-Length is kept: the
+// body is forwarded unchanged (blanked only for HEAD, where the
+// original length stays correct).
+fn usher_resp_header_lists(headers: string, ref names: List[string],
+                            ref values: List[string]) {
+  let pos = 0;
+  while pos < len(headers) {
+    let eol = pos;
+    while eol < len(headers) && byte_at(headers, eol) != 10 {
+      eol = eol + 1;
+    }
+    let line = headers[pos .. eol];
+    let tlen = len(line);
+    while tlen > 0 && byte_at(line, tlen - 1) <= 32 {
+      tlen = tlen - 1;
+    }
+    line = line[0 .. tlen];
+    let colon = 0 - 1;
+    let ci = 0;
+    while ci < len(line) {
+      if byte_at(line, ci) == 58 { colon = ci; break; }
+      ci = ci + 1;
+    }
+    if colon > 0 {
+      let name = line[0 .. colon];
+      let vs = colon + 1;
+      while vs < len(line) && byte_at(line, vs) == 32 { vs = vs + 1; }
+      let value = line[vs .. len(line)];
+      if !usher_is_hop_header(name) {
+        // HTTP/3 field names must be lowercase (RFC 9114 §4.1.2);
+        // HTTP/1.1 backends send mixed case, which nghttp3 rejects.
+        push(ref names, usher_lower(name));
+        push(ref values, value);
+      }
+    }
+    pos = eol + 1;
+  }
+}
+
+fn usher_udp_drain_in(ref conn: QuicConn, ref streams: QuicStreams,
+                      ref rpool: bytes, ref ep: H3Endpoint,
+                      ref qdec: QpackState, ref qenc: QpackState,
+                      ref in_pool: bytes, ref out_pool: bytes,
+                      ref eof_sids: List[int],
+                      ref buf: bytes) -> bool {
+  // Every stream the QUIC layer has opened, in creation order: request
+  // streams 0, 4, 8, ... plus the client's control/QPACK streams. The old
+  // fixed list (0, 2, 6, 10) only ever fed the first request.
+  let nsid = len(streams.ids);
+  let si = 0;
+  while si < nsid {
+    let sid = get(ref streams.ids, si);
+    while true {
+      let n = quic_conn_take_stream(ref conn, ref streams, ref rpool,
+                                    sid, ref buf, 0, len(buf));
+      if n <= 0 { break; }
+      if !h3_feed(ref ep, ref qdec, ref qenc, ref in_pool, ref out_pool,
+                  sid, ref buf, 0, n) {
+        io_eprintln("usher: h3 feed sid " + str(sid) + ": " + ep.err);
+        return false;
+      }
+      if n < len(buf) { break; }
+    }
+    if (sid & 3) == 0 && quic_stream_finished(ref streams, sid) {
+      let seen = false;
+      let ei = 0;
+      while ei < len(eof_sids) {
+        if get(ref eof_sids, ei) == sid { seen = true; }
+        ei = ei + 1;
+      }
+      if !seen {
+        if !h3_feed_eof(ref ep, sid) {
+          io_eprintln("usher: h3 eof: " + ep.err);
+          return false;
+        }
+        push(ref eof_sids, sid);
+      }
+    }
+    si = si + 1;
+  }
+  // Re-poll every request stream: encoder bytes arriving on the QPACK
+  // stream can unblock a header section on any stream, not just stream 0.
+  let pi = 0;
+  while pi < len(streams.ids) {
+    let psid = get(ref streams.ids, pi);
+    if (psid & 3) == 0 {
+      if !h3_poll(ref ep, ref qdec, ref qenc, ref in_pool, ref out_pool,
+                  psid) && ep.err != "" {
+        io_eprintln("usher: h3 poll: " + ep.err);
+        return false;
+      }
+    }
+    pi = pi + 1;
+  }
+  return true;
+}
+
+fn usher_udp_drain_out(ref ep: H3Endpoint, ref out_pool: bytes,
+                       ref conn: QuicConn, ref spool: bytes, sid: int,
+                       fin: bool, ref buf: bytes) {
+  // Backpressure: never take more from the endpoint than the
+  // conn spool can queue right now — bytes taken but unqueueable
+  // would be dropped. The rest stays in the endpoint pool
+  // (compacted on append) until ACKs free spool room.
+  let room = quic_conn_spool_room(ref conn, ref spool);
+  if room <= 0 { return; }
+  let cap = len(buf);
+  if room < cap { cap = room; }
+  let blen = 0;
+  while true {
+    let n = h3_take(ref ep, ref out_pool, sid, ref buf, blen,
+                    cap - blen);
+    if n <= 0 { break; }
+    blen = blen + n;
+  }
+  if blen > 0 {
+    // FIN rides this segment only when the endpoint is now empty
+    // for the stream (a room-capped partial take must not carry
+    // it — later segments would arrive after the FIN).
+    let fin_use = fin && h3_out_pending(ref ep, sid) == 0;
+    if !quic_conn_queue_stream_ex(ref conn, ref spool, sid, ref buf, 0,
+                                  blen, fin_use) {
+      io_eprintln("usher: h3 udp queue stream " + str(sid) + " failed");
+    }
+  }
+}
+
+// Sends a batch of equal-sized QUIC datagrams into one GSO sendmsg (the
+// last may be shorter). A single datagram goes through the plain write path.
+// The connection task talks to the accept-loop relay over a connected
+// loopback UDP socket. A batch goes in one datagram: [seg_size LE16][packets],
+// seg_size 0 meaning a single datagram. The relay forwards it to the public
+// peer with UDP GSO, so multiple connections coexist without losing batching.
+fn usher_udp_send_batch(ref txbatch: bytes, sfd: int, start: int,
+                        end: int, seg_size: int, count: int) -> bool {
+  let total = end - start;
+  if total <= 0 { return true; }
+  let seg = 0;
+  if count > 1 && total > seg_size { seg = seg_size; }
+  if start < 2 { return false; }
+  txbatch[start - 2] = seg % 256;
+  txbatch[start - 1] = (seg / 256) % 256;
+  let ns = io_write_from(sfd, ref txbatch, start - 2, total + 2);
+  if ns != total + 2 {
+    io_eprintln("usher: quic relay short send rc=" + str(ns));
+    return false;
+  }
+  return true;
+}
+
+fn usher_udp_flush(ref conn: QuicConn, ref sp_i: QuicSpace,
+                   ref sp_h: QuicSpace, ref sp_a: QuicSpace,
+                   ref streams: QuicStreams, ref cc: QuicCC,
+                   ref tls: bytes, ref crypto_pool: bytes,
+                   ref spool: bytes, ref pkt: bytes, sfd: int,
+                   now_us: int, ref sent_total: int,
+                   ref txctx: bytes, ref tb: bytes,
+                   ref txbatch: bytes) -> bool {
+  let flush_iters = 0;
+  let bstart = 2;
+  let boff = 2;
+  let bseg = 0;
+  let bcount = 0;
+  while true {
+    flush_iters = flush_iters + 1;
+    // quic_conn_send returns 0 at the cwnd/pacing limits, so this
+    // loop is bounded by the congestion window; the cap stays a
+    // runaway guard only. Each nested send pins a few arena bytes
+    // until the pump loop's scope scan, so the cap also bounds
+    // churn: 1024 nested sends OOM'd a 1 GiB stream (measured).
+    if flush_iters > 128 {
+      if !usher_udp_send_batch(ref txbatch, sfd, bstart, boff, bseg, bcount) {
+        return false;
+      }
+      return true;
+    }
+    if len(txbatch) - boff < 2048 {
+      if !usher_udp_send_batch(ref txbatch, sfd, bstart, boff, bseg, bcount) {
+        return false;
+      }
+      bstart = 2;
+      boff = 2;
+      bseg = 0;
+      bcount = 0;
+    }
+    let n = quic_conn_send(ref conn, ref sp_i, ref sp_h, ref sp_a,
+                           ref streams, ref cc, ref tls, ref crypto_pool,
+                           ref spool, ref txbatch[boff .. len(txbatch)],
+                           now_us, ref txctx, ref tb);
+    if n < 0 {
+      io_eprintln("usher: quic send: " + conn.err);
+      return false;
+    }
+    if n == 0 {
+      if !usher_udp_send_batch(ref txbatch, sfd, bstart, boff, bseg, bcount) {
+        return false;
+      }
+      return true;
+    }
+    if bcount == 0 {
+      bseg = n;
+      boff = boff + n;
+      bcount = 1;
+    } else if n == bseg {
+      boff = boff + n;
+      bcount = bcount + 1;
+    } else if n < bseg {
+      boff = boff + n;
+      bcount = bcount + 1;
+      if !usher_udp_send_batch(ref txbatch, sfd, bstart, boff, bseg, bcount) {
+        return false;
+      }
+      bstart = 2;
+      boff = 2;
+      bseg = 0;
+      bcount = 0;
+    } else {
+      if !usher_udp_send_batch(ref txbatch, sfd, bstart, boff, bseg, bcount) {
+        return false;
+      }
+      bstart = boff;
+      boff = boff + n;
+      bseg = n;
+      bcount = 1;
+    }
+    sent_total = sent_total + n;
+  }
+  return true;
+}
+
+// Translates the endpoint's pending h3 request to HTTP/1.1 through
+// serve_conn on a loopback pair and queues the h3 response. Pair or
+// upstream trouble degrades to a 502 response, not a dropped conn.
+// Reads one Content-Length-framed response from the pair socket
+// directly into body[] (the proxy always reframes with CL on this
+// pair, and serve_conn has already written everything by the time
+// we read — sequential translate). Avoids the generic response
+// reader's string-accumulation copies, which blew the task arena
+// on large bodies. Returns the status (0 on parse failure);
+// *body_len receives the byte count capped at len(body).
+fn usher_udp_read_pair_head(ref sock: file, ref head: bytes,
+                              ref head_len: int,
+                              ref body_len: int) -> int {
+  let fd = 0;
+  unsafe { fd = file_fd(sock); }
+  let hn = 0;
+  let prev3 = 0;
+  let prev2 = 0;
+  let prev1 = 0;
+  let one = buffer(1);
+  let done_head = false;
+  while hn < len(head) && !done_head {
+    let n = io_read_into(fd, ref one, 0, 1);
+    if n <= 0 { return 0; }
+    head[hn] = one[0];
+    hn = hn + 1;
+    if prev3 == 13 && prev2 == 10 && prev1 == 13 && one[0] == 10 {
+      done_head = true;
+    }
+    prev3 = prev2;
+    prev2 = prev1;
+    prev1 = one[0];
+  }
+  if !done_head { return 0; }
+  head_len = hn;
+  let hv = clone(head[0..hn]);
+  let hs = str(hv);
+  let sp1 = 0;
+  while sp1 < len(hs) && byte_at(hs, sp1) != 32 { sp1 = sp1 + 1; }
+  let sp2 = sp1 + 1;
+  while sp2 < len(hs) && byte_at(hs, sp2) != 32 &&
+        byte_at(hs, sp2) != 13 {
+    sp2 = sp2 + 1;
+  }
+  let status = 0;
+  let si = sp1 + 1;
+  while si < sp2 {
+    status = status * 10 + byte_at(hs, si) - 48;
+    si = si + 1;
+  }
+  let cl_s = http_header_value(hs, "content-length");
+  if len(cl_s) == 0 { return 0; }
+  let cl = 0;
+  let ci = 0;
+  while ci < len(cl_s) {
+    cl = cl * 10 + byte_at(cl_s, ci) - 48;
+    ci = ci + 1;
+  }
+  // Declared body length only; the caller streams the bytes
+  // from the pair socket in chunks (no whole-body buffering).
+  body_len = cl;
+  return status;
+}
+
+// The pump end of a translated pair, returned by value: plain
+// files close at scope exit, so the caller (which streams the
+// body across loop iterations) needs resource ownership to keep
+// the fd alive. The generated drop closes it.
+// serve_conn's result: the status code plus, when the proxy deferred a large
+// response body, the duplicated upstream descriptor and how many bytes are
+// still unread there (so the h3 edge pumps it without a buffer).
+struct ConnOut {
+  code: int;
+  drem: int;
+  dfd: int;
+  dpref: int;   // body bytes the proxy re-emitted on the pair
+}
+
+fn serve_conn_spawn(client: file, snapshot: string, client_ip: string,
+                  page: int) -> int {
+  let o = serve_conn(client, snapshot, false, client_ip, page);
+  return o.code;
+}
+
+resource PumpFile {
+  f: file;
+  fd: int;
+  deferred: int;   // 1: fd is a dup of the upstream, body still unread there
+  prefix: int;     // body bytes waiting on the pair before fd is used
+  pfd: int;        // the pair's descriptor, for that prefix
+}
+
+// Opens the loopback h1 pair, writes the request, runs serve_conn
+// to completion, half-closes, and reads the response HEADERS.
+// Returns the pump end (dummy ephemeral socket on any failure);
+// the caller streams the body from it. serve_conn owns (and
+// closes) the serve end.
+fn usher_pair_exchange(local: bytes, snapshot: string, client_ip: string,
+                       page: int, head: string,
+                       body_s: string, ref out_status: int,
+                       ref out_names: List[string],
+                       ref out_values: List[string],
+                       ref out_len: int, ref buf: bytes) -> PumpFile {
+  match net_listen(local, 0) {
+    Result.Ok(pl) => {
+      let pfd = 0;
+      unsafe { pfd = file_fd(pl); }
+      match net_connect(local, io_listen_port(pfd)) {
+        Result.Ok(pair_serve) => {
+          match net_accept(pl) {
+            Result.Ok(pair_pump) => {
+              close(pl);
+              let psfd0 = 0;
+              unsafe { psfd0 = file_fd(pair_serve); }
+              let ppfd0 = 0;
+              unsafe { ppfd0 = file_fd(pair_pump); }
+              io_set_sock_buffers(psfd0, 4194304, 4194304);
+              io_set_sock_buffers(ppfd0, 4194304, 4194304);
+              let wrote = false;
+              match http_write_all(ref pair_pump, head) {
+                Result.Ok(w) => { wrote = true; }
+                Result.Err(e) => {
+                  io_eprintln("usher: h3 pair write: " + e);
+                }
+              }
+              if wrote && len(body_s) > 0 {
+                let bb = bytes(body_s);
+                let off = 0;
+                while off < len(bb) {
+                  let w = write(pair_pump, bb[off .. len(bb)]);
+                  if w <= 0 { wrote = false; break; }
+                  off = off + w;
+                }
+              }
+              if wrote {
+                io_shutdown_write(ppfd0);
+                let sres = serve_conn(pair_serve, snapshot, true, client_ip, page);
+                // serve_conn owns pair_serve now; half-close its
+                // write side so close-delimited responses
+                // terminate for the reader below instead of hanging.
+                io_shutdown_write(psfd0);
+                let head_len_tmp = 0;
+                let st = usher_udp_read_pair_head(ref pair_pump, ref buf,
+                                                  ref head_len_tmp,
+                                                  ref out_len);
+                if st > 0 {
+                  out_status = st;
+                  let hv2 = clone(buf[0..head_len_tmp]);
+                  let hs = str(hv2);
+                  usher_resp_header_lists(hs, ref out_names,
+                                          ref out_values);
+                  if sres.drem >= 0 && sres.dfd >= 0 {
+                    // The proxy left the body in the upstream socket and
+                    // handed back a duplicate: pump that descriptor directly,
+                    // so the pair (fixed 4 MiB) never carries the body and
+                    // any response size streams with bounded memory. The
+                    // pair still holds the bytes the head scan over-read.
+                    let pair_fd = io_fd(ref pair_pump);
+                    out_len = sres.drem;
+                    return PumpFile { f: pair_pump, fd: sres.dfd,
+                                      deferred: 1, prefix: sres.dpref,
+                                      pfd: pair_fd };
+                  }
+                  let pump_local = pair_pump;
+                  let pump_fd = io_fd(ref pump_local);
+                  return PumpFile { f: pump_local, fd: pump_fd, deferred: 0, prefix: 0, pfd: pump_fd };
+                }
+                io_eprintln("usher: h3 pair response unreadable");
+                close(pair_pump);
+              } else {
+                close(pair_pump);
+                close(pair_serve);
+              }
+              let dummy = usher_udp_ephemeral(local);
+              let dummy_fd = io_fd(ref dummy);
+              return PumpFile { f: dummy, fd: dummy_fd, deferred: 0, prefix: 0, pfd: dummy_fd };
+            }
+            Result.Err(e) => {
+              io_eprintln("usher: h3 pair accept: " + e);
+              close(pl);
+              close(pair_serve);
+              let dummy = usher_udp_ephemeral(local);
+              let dummy_fd = io_fd(ref dummy);
+              return PumpFile { f: dummy, fd: dummy_fd, deferred: 0, prefix: 0, pfd: dummy_fd };
+            }
+          }
+        }
+        Result.Err(e) => {
+          io_eprintln("usher: h3 pair connect: " + e);
+          close(pl);
+          let dummy = usher_udp_ephemeral(local);
+          let dummy_fd = io_fd(ref dummy);
+          return PumpFile { f: dummy, fd: dummy_fd, deferred: 0, prefix: 0, pfd: dummy_fd };
+        }
+      }
+    }
+    Result.Err(e) => {
+      io_eprintln("usher: h3 pair listen: " + e);
+      let dummy = usher_udp_ephemeral(local);
+      let dummy_fd = io_fd(ref dummy);
+      return PumpFile { f: dummy, fd: dummy_fd, deferred: 0, prefix: 0, pfd: dummy_fd };
+    }
+  }
+}
+
+// Runs the pair exchange for the pending request and returns the
+// response body bytes (empty on HEAD or failure, status 502). The
+// caller sends HEADERS + DATA chunks (see serve_udp_conn) so
+// bodies larger than the endpoint pool stream instead of failing
+// the one-shot queue.
+fn usher_udp_translate(ref ep: H3Endpoint, snapshot: string,
+                       client_ip: string, page: int,
+                       ref local: bytes, ref out_status: int,
+                       ref out_names: List[string],
+                       ref out_values: List[string],
+                       ref out_len: int,
+                       ref buf: bytes) -> PumpFile {
+  let is_head = ep.pend_method == "HEAD";
+  let wire_method = ep.pend_method;
+  if is_head { wire_method = "GET"; }
+  let host = ep.pend_authority;
+  if host == "" { host = "localhost"; }
+  let head = wire_method + " " + ep.pend_path + " HTTP/1.1\r\nHost: " +
+             host + "\r\n";
+  let hi = 0;
+  while hi < len(ep.pend_names) {
+    let hn = get(ref ep.pend_names, hi);
+    let hnl = usher_lower(hn);
+    // Host and Content-Length are recomputed below; forwarding the
+    // client's copies would duplicate both on the h1 pair.
+    if hnl != "content-length" && hnl != "host" {
+      head = head + hn + ": " + get(ref ep.pend_values, hi) + "\r\n";
+    }
+    hi = hi + 1;
+  }
+  head = head + "Content-Length: " + str(len(ep.pend_body)) + "\r\n\r\n";
+  out_len = 0 - 1;
+  let status = 502;
+  let pump = usher_pair_exchange(local, snapshot, client_ip, page, head,
+                                 ep.pend_body,
+                                 ref status, ref out_names,
+                                 ref out_values, ref out_len, ref buf);
+  out_status = status;
+  if is_head && out_len > 0 { out_len = 0; }
+  return pump;
+}
+
+// Monotonic milliseconds for policy timers (stall watchdog, idle
+// timeout, key rotation). This was the wall clock (epoch) with a
+// fictitious fallback: NTP steps corrupted RTT/idle arithmetic.
+fn usher_udp_now_ms() -> int {
+  return clock_monotonic_us() / 1000;
+}
+
+// Binds the listen port for a per-connection task, retrying
+// briefly while the accept loop's close settles. Returns an
+// ephemeral dummy (ok=false) if every try fails; the caller
+// closes it unused. The file must come back via return, not by
+// assigning a match-arm variable (does not propagate here).
+
+// Placeholder handle for the optional UDP listener: an ephemeral
+// UDP socket, replaced by the real bind when listen_udp is set.
+// (The handle must come back via return, not by assigning a
+// match-arm variable — match-arm assignment to an outer file
+// does not propagate in this subset.)
+fn usher_udp_ephemeral(local: bytes) -> file {
+  match net_udp_bind(local, 0) {
+    Result.Ok(f) => { return f; }
+    Result.Err(e) => {
+      io_eprintln("usher: udp ephemeral: " + e);
+      return usher_any_listener(local, 0);
+    }
+  }
+}
+
+// One QUIC connection in its own task: the accept loop passes a loopback
+// UDP socket already connected to its relay port plus the client IP and the
+// path datagram budget. Datagrams from the peer arrive through the relay;
+// outgoing batches go back to the relay with a 2-byte segment-size header
+// (0 for a single datagram) and the relay forwards them with UDP GSO. The
+// task sends a 5-byte DONE! control datagram before closing so the loop
+// frees its peer-table slot. Per-connection tasks also keep the task arena
+// bounded: a long-lived owner task accumulates nested serve_conn allocations
+// until the runtime aborts OOM (measured: second connection dies).
+// Streams a translated response body from the pair socket to
+// the QUIC connection in 16KiB chunks, interleaving flush and
+// ACK feeds. Owns the pump for the duration (by-value resource:
+// the generated drop closes the pair fd on return). Running
+// this in its own function keeps the loop-body scope of
+// serve_udp_conn free of long-lived allocations, so its scan
+// can reclaim the iteration's discards (serve_conn's included)
+// instead of pinning them in the task arena. Returns true when
+// the connection died mid-stream.
+
+fn usher_udp_stream_body(ref pump: PumpFile, ref ep: H3Endpoint,
+                         ref out_pool: bytes, rsid: int,
+                         ref conn: QuicConn, ref sp_i: QuicSpace,
+                         ref sp_h: QuicSpace, ref sp_a: QuicSpace,
+                         ref streams: QuicStreams, ref cc: QuicCC,
+                         ref utls: bytes, ref crypto_pool: bytes,
+                         ref spool: bytes, ref pkt: bytes,
+                         sfd: int, pfd: int, ref rpool: bytes,
+                         ref feed_scratch: bytes, ref feed_plain: bytes,
+                         ref rxctx: bytes, ref txctx: bytes, ref tb: bytes,
+                         ref ack_iv: List[int], ref ack_pn: List[int],
+                         ref ack_ms: List[int], ref ack_sz: List[int],
+                         ref loss_pn: List[int], ref loss_us: List[int],
+                         ref loss_sz: List[int],
+                         ref chunk_buf: bytes,
+                         ref drain_buf: bytes, ref tx_since_update: int,
+                         ref last_recv_ms: int,
+                         ref resp_off: int, ref resp_body_len: int,
+                         ref txbatch: bytes) -> bool {
+  // last_recv_ms belongs to the caller (the connection loop): that
+  // loop is suspended inside this pump for the whole body, and it
+  // uses this timestamp to decide whether the peer went silent. It
+  // used to be a local copy, so after a body longer than the idle
+  // window the loop resumed against a timestamp from before the
+  // body started, declared an instant idle, and closed the socket
+  // while bytes were still owed (measured: 20 GiB truncated by the
+  // endpoint backlog, client then got ICMP port-unreachable).
+  let hit_done = false;
+  let uep = io_epoll_new();
+  io_epoll_add(uep, sfd, true, false, 1);
+  let evs = buffer(24);
+  let prefix_left = pump.prefix;
+  let bfd = pump.pfd;
+  // Bound the transfer by lack of progress, not by a fixed iteration
+  // count: a 16 KiB chunk can take several pacing rounds, so any count
+  // derived from the body trips on a long response (a 200k cap died at
+  // 3.2 GiB on the way to 20 GiB). A stalled peer is the real failure.
+  let last_progress = 0 - 1;
+  let last_progress_ms = usher_udp_now_ms();
+  let stalled = 0;
+  while resp_off < resp_body_len && !hit_done {
+    // Headers (and any control bytes) must leave the endpoint pool before
+    // body DATA frames are appended directly to the QUIC stream spool.
+    if h3_out_pending(ref ep, rsid) > 0 {
+      usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool,
+                          rsid, false, ref drain_buf);
+    }
+    if h3_out_pending(ref ep, rsid) == 0 {
+      let room = quic_conn_spool_room(ref conn, ref spool);
+      if room > 8 {
+        let want = resp_body_len - resp_off;
+        if want > 65536 { want = 65536; }
+        let cap = room - 5;
+        if want > cap { want = cap; }
+        // Bytes the proxy's head scan over-read travel on the pair; drain
+        // them first, then the rest of the body comes from the upstream fd.
+        let src = pfd;
+        if prefix_left > 0 {
+          src = bfd;
+          if want > prefix_left { want = prefix_left; }
+        }
+        if want > 0 {
+          let pos = quic_conn_spool_reserve(ref conn, ref spool, 5 + want);
+          if pos >= 0 {
+            let got = 0;
+            while got < want {
+              let n = io_read_into(src, ref spool, pos + 5 + got,
+                                   want - got);
+              if n <= 0 { break; }
+              got = got + n;
+            }
+            if got == 0 {
+              io_eprintln("usher: h3 pair body ended early");
+              resp_body_len = resp_off;
+              break;
+            }
+            // Reserve 5 bytes for the largest DATA header (type + 4-byte
+            // length); a shorter tail frame slides left before the header.
+            let hlen = 1 + quic_varint_len(got);
+            if hlen < 5 {
+              let mv = 0;
+              while mv < got {
+                spool[pos + hlen + mv] = spool[pos + 5 + mv];
+                mv = mv + 1;
+              }
+            }
+            spool[pos] = 0;
+            let vl = quic_varint_put(got, ref spool, pos + 1);
+            let fin_use = resp_off + got >= resp_body_len &&
+                          h3_out_pending(ref ep, rsid) == 0;
+            quic_conn_spool_commit(ref conn, rsid, pos, 1 + vl + got,
+                                   fin_use);
+            resp_off = resp_off + got;
+            if prefix_left > 0 {
+              prefix_left = prefix_left - got;
+            } else if got < want {
+              resp_body_len = resp_off;
+            }
+          }
+        }
+      }
+    }
+    // Flush only when the pacing window allows a packet:
+    // spinning conn_send while pace-blocked burns allocations
+    // per call for zero progress.
+    let now_us = clock_monotonic_us();
+    let pace_blocked = quic_conn_pacing_blocked(ref conn, ref cc, ref sp_a,
+                                                quic_conn_dgram(ref conn),
+                                                now_us);
+    if !pace_blocked &&
+       !usher_udp_flush(ref conn, ref sp_i, ref sp_h, ref sp_a,
+                        ref streams, ref cc, ref utls,
+                        ref crypto_pool, ref spool, ref pkt,
+                        sfd, now_us,
+                        ref tx_since_update, ref txctx,
+                        ref tb, ref txbatch) {
+      hit_done = true;
+    }
+    if conn.closed { hit_done = true; }
+    if !hit_done {
+      if usher_udp_now_ms() - last_progress_ms > 120000 {
+        io_eprintln("usher: h3 body stream stalled");
+        break;
+      }
+      // Idle iterations must not burn arena: when nothing moved,
+      // back off to a full window instead of spinning at 2 ms
+      // (measured OOM on long transfers from the churn alone).
+      let wait_ms = 0;
+      if resp_off == last_progress {
+        stalled = stalled + 1;
+        wait_ms = 1;
+        if stalled > 8 { wait_ms = 50; }
+      } else {
+        last_progress = resp_off;
+        last_progress_ms = usher_udp_now_ms();
+        stalled = 0;
+      }
+      // A sub-millisecond pacing window must not pay a whole epoll
+      // millisecond per burst: that clamps bulk transfers to one
+      // burst per ms. Spin the loop without sleeping until the
+      // window opens (ACKs keep arriving meanwhile). Unsampled
+      // (negative) rtt_min keeps the backoff — its window is 25 ms.
+      if pace_blocked && sp_a.rtt_min_us >= 0 && sp_a.rtt_min_us <= 1000 {
+        wait_ms = 0;
+      }
+      if quic_conn_spool_room(ref conn, ref spool) <= 8 {
+        wait_ms = 25;
+      }
+      // Wake at the next driver timer instead of the blind
+      // backoff above: loss_time (time-threshold sweep) and the
+      // PTO probe run when due, so a loss episode costs the
+      // timer latency, not up to 50 ms of polling granularity.
+      // The spin case (wait_ms == 0) is never raised by this cap.
+      let tnow_us = clock_monotonic_us();
+      let t_rem = 0 - 1;
+      if sp_a.loss_time_us >= 0 {
+        t_rem = sp_a.loss_time_us - tnow_us;
+      }
+      if sp_a.pto_time_us >= 0 && len(sp_a.sent_pn) > 0 {
+        let r_pto = sp_a.pto_time_us - tnow_us;
+        if t_rem < 0 || r_pto < t_rem { t_rem = r_pto; }
+      }
+      if t_rem >= 0 {
+        let w_cap = t_rem / 1000 + 1;
+        if w_cap < wait_ms { wait_ms = w_cap; }
+      }
+      // Packets in flight mean the next event is an ACK (inbound:
+      // epoll wakes immediately) or a PTO expiry (covered by t_rem).
+      // The stalled/idle backoff above must not apply here: sleeping
+      // 25-50 ms while waiting for the recovery that unblocks the
+      // spool is a feedback loop (measured: a 9% burst-loss pattern
+      // crawled at ~110 packets/s with RTT 53 us and cwnd 27 KB).
+      if len(sp_a.sent_pn) > 0 && wait_ms > 2 {
+        wait_ms = 2;
+      }
+      let nev2 = io_epoll_wait(uep, ref evs, 2, wait_ms);
+      let readable2 = false;
+      let evi2 = 0;
+      while evi2 < nev2 {
+        if io_event_token(ref evs, evi2) == 1 &&
+           io_can_read(io_event_ready(ref evs, evi2)) {
+          readable2 = true;
+        }
+        evi2 = evi2 + 1;
+      }
+      // Drain every datagram already queued (ACKs free spool
+      // room; one per turn starved the window and made large
+      // transfers crawl).
+      let drained = 0;
+      // A 1 MiB in-flight window makes the peer send hundreds of ACK
+      // datagrams per burst; draining 8 per turn let them queue up, so
+      // the RTT samples (and loss) were measured late.
+      while readable2 && drained < 256 && !hit_done {
+        drained = drained + 1;
+        let dlen2 = io_read_into(sfd, ref pkt, 0, 2048);
+        if dlen2 < 0 {
+          if dlen2 != 0 - 111 {
+            io_eprintln("usher: udp recv rc=" + str(dlen2));
+          }
+          hit_done = true;
+        } else if dlen2 > 0 {
+          last_recv_ms = usher_udp_now_ms();
+          let frc2 = quic_conn_feed(ref conn, ref sp_i, ref sp_h,
+                                    ref sp_a, ref streams, ref cc,
+                                    ref utls, ref crypto_pool, ref rpool,
+                                    ref pkt, dlen2, clock_monotonic_us(),
+                                    ref feed_scratch, ref feed_plain,
+                                    ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz);
+          if frc2 != 0 {
+            io_eprintln("usher: quic feed: " + conn.err);
+            hit_done = true;
+          }
+        }
+        readable2 = false;
+        if !hit_done {
+          let nev3 = io_epoll_wait(uep, ref evs, 2, 0);
+          let evi3 = 0;
+          while evi3 < nev3 {
+            if io_event_token(ref evs, evi3) == 1 &&
+               io_can_read(io_event_ready(ref evs, evi3)) {
+              readable2 = true;
+            }
+            evi3 = evi3 + 1;
+          }
+        }
+      }
+    }
+  }
+  io_close(uep);
+  if pump.deferred == 1 { io_close(pfd); }
+  return hit_done;
+}
+
+fn usher_udp_task_done(ref s: file, sfd: int) -> bool {
+  let done = buffer(5);
+  done[0] = 68; done[1] = 79; done[2] = 78; done[3] = 69; done[4] = 33;
+  return io_write_from(sfd, ref done, 0, 5) == 5;
+}
+
+fn serve_udp_conn(s: file, snapshot: string, client_ip: string,
+                  dgram: int, page: int) -> int {
+  let cfg = proxy_config_load(snapshot);
+  if !cfg.valid || cfg.udp_port == 0 {
+    io_eprintln("usher: udp datagram without listen_udp config");
+    let sfd0 = io_fd(ref s);
+    usher_udp_task_done(ref s, sfd0);
+    close(s);
+    return 1;
+  }
+  let sfd = io_fd(ref s);
+  let pair_local = address_of("127.0.0.1");
+  let cert_full = buffer(8192);
+  let cert_len = 0;
+  let secret = buffer(32);
+  if !usher_tls_material(cfg.udp_cert, cfg.udp_key, ref cert_full,
+                         ref cert_len, ref secret) {
+    io_eprintln("usher: udp certificate/key load failed");
+    usher_udp_task_done(ref s, sfd);
+    close(s);
+    return 1;
+  }
+  let cert_der = cert_full[0 .. cert_len];
+  // Connected UDP socket to the accept-loop relay: io_read_into/io_write_from
+  // move datagrams with no per-datagram allocation, and the relay routes by
+  // source port to this connection's public peer.
+    let pkt = buffer(4096);
+    let pdlen = io_read_into(sfd, ref pkt, 0, 2048);
+    if pdlen <= 0 {
+      io_eprintln("usher: udp task initial read rc=" + str(pdlen));
+      usher_udp_task_done(ref s, sfd);
+      close(s);
+      return 1;
+    }
+    let feed_scratch = buffer(4096);
+    let feed_plain = buffer(4096);
+    // Reused ACK/loss scratch lists for quic_conn_feed (fresh
+    // lists per ACK frame stranded arena backings on lossy
+    // transfers; see conn_process_ack).
+    let ack_iv = List[int](1024);
+    let ack_pn = List[int](1024);
+    let ack_ms = List[int](1024);
+    let ack_sz = List[int](1024);
+    let loss_pn = List[int](64);
+    let loss_us = List[int](64);
+    let loss_sz = List[int](64);
+    let txctx = buffer(16384);
+    let rxctx = buffer(16384);
+    let tb = aes_tables();
+    let scid = buffer(8);
+    io_random(ref scid);
+    let conn = quic_conn_new(true, scid, buffer(0), "", buffer(0),
+                             buffer(0), cert_der, secret, 131072,
+                             262144, 262144, 262144, dgram);
+    conn.retry_enabled = true;
+    let sp_i = quic_space_new(true);
+    let sp_h = quic_space_new(true);
+    let sp_a = quic_space_new(false);
+    let streams = quic_streams_new(262144, 262144, 262144, 65536);
+    let cc = quic_cc_new(dgram);
+    let utls = tls_quic_new();
+    let crypto_pool = buffer(16384);
+    // 256 KiB spool (with the 256 KiB cwnd cap): the old 64 KiB
+    // spool was sized when tail-loss recovery deadlocked on a
+    // connection-window accounting leak; with exact hole resend
+    // and early probes it pipelines properly (gated by injected
+    // loss runs — see PLANO-USHER.md).
+    let spool = buffer(131072);
+    let rpool = buffer(quic_stream_pool_size(65536));
+    let ep = h3_endpoint_new(true, 4096, 16);
+    let qenc = qpack_encoder_new(4096);
+    let qdec = qpack_decoder_new(4096, 16);
+    let in_pool = buffer(32768);
+    // The body pump enqueues 64 KiB DATA frames; h3_out_space needs
+    // the whole frame contiguous in this pool (a 32 KiB pool made
+    // every 64 KiB chunk fail and stalled the stream at once).
+    let out_pool = buffer(131072);
+    // Reused drain scratch: allocating per call in the loop below
+    // accumulates in the task arena (nested calls do not rewind).
+    let drain_buf = buffer(65536);
+    let chunk_buf = buffer(65536);
+    let txbatch = buffer(65536);
+    let h3_requests = 0;
+    let responded_sid = 0 - 1;
+    let last_done_sid = 0 - 1;
+    let eof_sids = List[int](64);
+    let resp_active = false;
+    let resp_sid_v = 0 - 1;
+    let resp_off = 0;
+    let resp_body_len = 0;
+    let resp_status = 0;
+    // Pre-sized once (task scope): resetting these per request
+    // allocated fresh backings inside the loop body, whose
+    // aliveness aborted the loop scope scan and pinned the
+    // whole iteration's discards (handshake + serve_conn work
+    // for large bodies) in the task arena.
+    let resp_names = List[string](64);
+    let resp_values = List[string](64);
+    let last_recv_ms = usher_udp_now_ms();
+    let tx_since_update = 0;
+    let last_rotate_ms = last_recv_ms;
+    let idle_after_done = 0;
+    let rc = quic_conn_feed(ref conn, ref sp_i, ref sp_h, ref sp_a,
+                            ref streams, ref cc, ref utls, ref crypto_pool,
+                            ref rpool, ref pkt, pdlen, clock_monotonic_us(), ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz);
+    if rc != 0 {
+      io_eprintln("usher: quic first datagram: " + conn.err);
+      usher_udp_task_done(ref s, sfd);
+      close(s);
+      return 1;
+    }
+    if !h3_send_settings(ref ep, ref out_pool) {
+      io_eprintln("usher: h3 settings queue failed");
+      usher_udp_task_done(ref s, sfd);
+      close(s);
+      return 1;
+    }
+    usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool, 3,
+                        false, ref drain_buf);
+    let uep = io_epoll_new();
+    io_epoll_add(uep, sfd, true, false, 1);
+    let evs = buffer(24);
+    let done = false;
+    while !done {
+      let now_ms = usher_udp_now_ms();
+      let now_us = clock_monotonic_us();
+      if !usher_udp_flush(ref conn, ref sp_i, ref sp_h, ref sp_a,
+                          ref streams, ref cc, ref utls, ref crypto_pool,
+                          ref spool, ref pkt, sfd, now_us,
+                          ref tx_since_update, ref txctx, ref tb,
+                          ref txbatch) {
+        done = true;
+      }
+      // Rotate keys only on an idle connection: initiating mid
+      // transfer raced the peer's in-flight packets and stalled the
+      // response (measured). Idle rotation still bounds key lifetime.
+      if conn.hs_done && conn.app_keys_ready &&
+         len(conn.sq_sid) == 0 && cc.bytes_in_flight == 0 &&
+         h3_out_pending(ref ep, resp_sid_v) == 0 &&
+         (tx_since_update >= USHER_QUIC_KEY_UPDATE_BYTES ||
+          now_ms - last_rotate_ms >= USHER_QUIC_KEY_UPDATE_MS) {
+        quic_conn_initiate_key_update(ref conn);
+        tx_since_update = 0;
+        last_rotate_ms = now_ms;
+      }
+      if conn.closed { done = true; }
+      // An idle peer must not truncate a response that is still
+      // owed: with the tail unacked, recovery runs at the PTO
+      // backoff ceiling (128x, ~3 s per probe), which outlives
+      // this timeout — the old rule closed the connection and the
+      // client saw a short 200 (measured truncation at 8/20 GiB).
+      // Keep draining while bytes are owed, bounded by a hard cap.
+      let owed = false;
+      if responded_sid >= 0 && resp_body_len > 0 {
+        if resp_off < resp_body_len { owed = true; }
+        if resp_sid_v >= 0 && h3_out_pending(ref ep, resp_sid_v) > 0 {
+          owed = true;
+        }
+        if quic_conn_spool_room(ref conn, ref spool) < len(spool) {
+          owed = true;
+        }
+      }
+      if now_ms - last_recv_ms > 120000 {
+        if !owed || now_ms - last_recv_ms > 300000 {
+          io_eprintln("usher: quic connection idle timeout owed=" +
+                      str(owed));
+          done = true;
+        }
+      }
+      if !done {
+        let nev = io_epoll_wait(uep, ref evs, 2, 50);
+        let readable = false;
+        let evi = 0;
+        while evi < nev {
+          if io_event_token(ref evs, evi) == 1 &&
+             io_can_read(io_event_ready(ref evs, evi)) {
+            readable = true;
+          }
+          evi = evi + 1;
+        }
+        if readable {
+          let dlen = io_read_into(sfd, ref pkt, 0, 2048);
+          if dlen < 0 {
+            // -111 ECONNREFUSED: peer sent ICMP unreachable (it
+            // closed); a connected UDP socket surfaces it on read.
+            if dlen != 0 - 111 {
+              io_eprintln("usher: udp recv rc=" + str(dlen));
+            }
+            done = true;
+          } else if dlen > 0 {
+            last_recv_ms = usher_udp_now_ms();
+            let frc = quic_conn_feed(ref conn, ref sp_i, ref sp_h,
+                                     ref sp_a, ref streams, ref cc,
+                                     ref utls, ref crypto_pool, ref rpool,
+                                     ref pkt, dlen, clock_monotonic_us(), ref feed_scratch, ref feed_plain, ref rxctx, ref tb, ref ack_iv, ref ack_pn, ref ack_ms, ref ack_sz, ref loss_pn, ref loss_us, ref loss_sz);
+            if frc != 0 {
+              io_eprintln("usher: quic feed: " + conn.err);
+              done = true;
+            }
+          }
+        }
+      }
+      if !done {
+        if !usher_udp_drain_in(ref conn, ref streams, ref rpool, ref ep,
+                               ref qdec, ref qenc, ref in_pool, ref out_pool,
+                               ref eof_sids, ref drain_buf) {
+          done = true;
+        }
+      }
+      if !done && ep.pend_ready && ep.pend_sid != responded_sid &&
+         ep.pend_sid != last_done_sid &&
+         quic_stream_finished(ref streams, ep.pend_sid) {
+        responded_sid = ep.pend_sid;
+        while len(resp_names) > 0 { pop(ref resp_names); }
+        while len(resp_values) > 0 { pop(ref resp_values); }
+        let rsid = ep.pend_sid;
+        let pump = usher_udp_translate(ref ep, snapshot, client_ip, page,
+                                       ref pair_local,
+                                       ref resp_status, ref resp_names,
+                                       ref resp_values,
+                                       ref resp_body_len, ref drain_buf);
+        h3_request_clear(ref ep);
+        h3_requests = h3_requests + 1;
+        if resp_body_len < 0 { resp_body_len = 0; }
+        if h3_send_response_head(ref ep, ref qenc, ref out_pool, rsid,
+                                 resp_status, ref resp_names,
+                                 ref resp_values) {
+          resp_active = true;
+          resp_sid_v = rsid;
+          resp_off = 0;
+          usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool,
+                              7, false, ref drain_buf);
+          if resp_body_len == 0 {
+            // HEAD: the proxy may have deferred a body that will never
+            // be pumped; the descriptor is ours to close.
+            if pump.deferred == 1 { io_close(pump.fd); }
+            usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool,
+                                rsid, true, ref drain_buf);
+            resp_active = false;
+          } else {
+            usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool,
+                                rsid, false, ref drain_buf);
+            // Stream the whole body here (pump is block-scoped:
+            // resources cannot be reassigned or stored across
+            // loop iterations). The helper owns the pump.
+            let pfd2 = pump.fd;
+            if usher_udp_stream_body(ref pump, ref ep, ref out_pool, rsid,
+                                     ref conn, ref sp_i, ref sp_h, ref sp_a,
+                                     ref streams, ref cc, ref utls,
+                                     ref crypto_pool, ref spool, ref pkt,
+                                     sfd, pfd2, ref rpool, ref feed_scratch,
+                                     ref feed_plain, ref rxctx, ref txctx, ref tb,
+                                     ref ack_iv, ref ack_pn, ref ack_ms,
+                                     ref ack_sz, ref loss_pn, ref loss_us,
+                                     ref loss_sz,
+                                     ref chunk_buf,
+                                     ref drain_buf,
+                                     ref tx_since_update,
+                                     ref last_recv_ms,
+                                     ref resp_off, ref resp_body_len,
+                                     ref txbatch) {
+              done = true;
+            }
+            resp_active = false;
+          }
+        } else {
+          io_eprintln("usher: h3 response head queue: " + ep.err);
+          if pump.deferred == 1 { io_close(pump.fd); }
+          done = true;
+        }
+      }
+      if !done {
+        usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool, 3,
+                            false, ref drain_buf);
+        usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool, 7,
+                            false, ref drain_buf);
+        // Response bytes beyond the spool room stay queued in
+        // the endpoint pool; keep draining the response stream
+        // each turn. Once every chunk is appended (resp_active
+        // cleared), the drain that empties the endpoint carries
+        // the FIN (drain_out checks pending before applying it).
+        usher_udp_drain_out(ref ep, ref out_pool, ref conn, ref spool,
+                            resp_sid_v, !resp_active, ref drain_buf);
+      }
+      // Once the response is fully appended, drained and ACKed (spool
+      // empty), reset for the next request on this connection instead of
+      // closing it: the client already has the full response and its FIN,
+      // and HTTP/3 connections are meant to carry sequential requests.
+      // last_done_sid stops the just-finished request (still marked
+      // pend_ready in the endpoint) from being translated a second time
+      // while the next request is in flight.
+      if !done && responded_sid >= 0 && !resp_active {
+        idle_after_done = idle_after_done + 1;
+      }
+      if !done && responded_sid >= 0 && !resp_active &&
+         resp_off >= resp_body_len &&
+         h3_out_pending(ref ep, resp_sid_v) == 0 &&
+         quic_conn_spool_room(ref conn, ref spool) >= len(spool) {
+        // Grace: the client's final ACK can arrive a turn later;
+        // ending immediately truncated the tail (measured).
+        idle_after_done = idle_after_done + 1;
+        if idle_after_done >= 5 {
+          last_done_sid = responded_sid;
+          responded_sid = 0 - 1;
+          resp_sid_v = 0 - 1;
+          resp_off = 0;
+          resp_body_len = 0;
+          resp_active = false;
+          idle_after_done = 0;
+          // Foundation bound: the QUIC/HTTP-3 per-stream tables are not
+          // pruned yet, so cap sequential requests per connection and let
+          // clients reconnect instead of growing the task arena forever.
+          if h3_requests >= 256 { done = true; }
+        }
+      }
+    }
+    io_epoll_del(uep, sfd);
+    io_close(uep);
+
+    io_eprintln("usher: quic connection ended hs_done=" +
+                str(conn.hs_done));
+    usher_udp_task_done(ref s, sfd);
+    close(s);
+    return 0;
+}
+
+// ------------------------------------------------------------------ ACME edge
+fn usher_dirname(p: string) -> string {
+  let last = 0 - 1;
+  let i = 0;
+  while i < len(p) {
+    if byte_at(p, i) == 47 { last = i; }
+    i = i + 1;
+  }
+  if last < 1 { return "."; }
+  let r = p[0..last];
+  return r;
+}
+
+fn usher_cert_fresh(cert_path: string) -> bool {
+  if !file_exists(cert_path) { return false; }
+  let der = buffer(65536);
+  let n = x509_pem_der(read_file(cert_path), ref der);
+  if n < 32 { return false; }
+  let cert = x509_empty();
+  if !x509_parse(ref der, n, ref cert) { return false; }
+  let now = clock_epoch_ms() / 1000;
+  return cert.not_after - now > 30 * 86400;
+}
+
+fn usher_acme_challenge(ref c: file, client_ip: string, path: string,
+                        cert_path: string, started: int, page: int) -> bool {
+  let prefix = "/.well-known/acme-challenge/";
+  let token = "";
+  if len(path) > len(prefix) { token = path[len(prefix) .. len(path)]; }
+  let ok = len(token) >= 1 && len(token) <= 128;
+  if ok {
+    let i = 0;
+    while i < len(token) {
+      let ch = byte_at(token, i);
+      let good = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+                 (ch >= 48 && ch <= 57) || ch == 45 || ch == 95;
+      if !good { ok = false; }
+      i = i + 1;
+    }
+  }
+  let status = 404;
+  let body = "";
+  if ok {
+    let file_path = usher_dirname(cert_path) + "/acme-challenge/" + token;
+    if file_exists(file_path) {
+      body = read_file(file_path);
+      status = 200;
+    }
+  }
+  let reason = "Not Found";
+  if status == 200 { reason = "OK"; }
+  let resp = "HTTP/1.1 " + str(status) + " " + reason +
+             "\r\nContent-Type: text/plain\r\nContent-Length: " +
+             str(len(body)) + "\r\nConnection: close\r\n\r\n" + body;
+  match http_write_all(ref c, resp) {
+    Result.Ok(wrote) => {
+      usher_log(page, started, client_ip, "GET", path, status, "-", wrote, "");
+      return true;
+    }
+    Result.Err(error) => { return false; }
+  }
+}
+
+// One issuance attempt in its own task (the accept loop keeps serving
+// the challenge files meanwhile). A still-valid certificate skips the
+// work, which is also what keeps SIGHUP reloads from burning the
+// issuer's duplicate-certificate rate limit. Failures leave any
+// existing cert/key files untouched; TLS connections keep failing the
+// material load until a later attempt succeeds.
+fn acme_issuer(snapshot: string) -> int {
+  let cfg = proxy_config_load(snapshot);
+  if !cfg.valid || cfg.acme_domain == "" { return 0; }
+  if usher_cert_fresh(cfg.acme_cert) {
+    io_eprintln("usher: acme certificate for " + cfg.acme_domain +
+                " still valid, skipping");
+    return 0;
+  }
+  let dir_url = cfg.acme_dir;
+  if dir_url == "" {
+    dir_url = "https://acme-v02.api.letsencrypt.org/directory";
+  }
+  let ctx = acme_ctx_generate(dir_url, "");
+  if ctx.error != "" {
+    io_eprintln("usher: acme: " + ctx.error);
+    return 1;
+  }
+  let chall_dir = usher_dirname(cfg.acme_cert) + "/acme-challenge";
+  let ok = acme_issue(ref ctx, cfg.acme_domain, cfg.acme_email, chall_dir,
+                      cfg.acme_cert, cfg.acme_key);
+  if ok {
+    io_eprintln("usher: acme certificate issued for " + cfg.acme_domain);
+    return 0;
+  }
+  io_eprintln("usher: acme issuance failed: " + ctx.error);
+  return 1;
+}
+
+// ------------------------------------------------------------ admin API
+// Loopback-only listener (Caddy parity): the trust boundary is the
+// machine itself, so there is no token auth in v1 (PRD D-G stays open
+// for any remote-admin design). Publishing goes through the exact same
+// validation as file reloads; a successful publish from a task drops
+// an .acme-reload marker the accept loop turns into an issuer spawn
+// (tasks may not spawn).
+
+fn usher_admin_reply(ref c: file, status: int, reason: string,
+                     ctype: string, body: string) {
+  let resp = "HTTP/1.1 " + str(status) + " " + reason +
+             "\r\nContent-Type: " + ctype +
+             "\r\nContent-Length: " + str(len(body)) +
+             "\r\nConnection: close\r\n\r\n" + body;
+  match http_write_all(ref c, resp) {
+    Result.Ok(w) => { }
+    Result.Err(e) => { }
+  }
+}
+
+fn usher_config_json(ref cfg: ProxyConfig) -> string {
+  let routes = "";
+  let table = cfg.table;
+  let i = 0;
+  while i < len(table.routes) {
+    let r = proxy_route_at(ref table, i);
+    if i > 0 { routes = routes + ","; }
+    routes = routes + "{\"prefix\":" + json_quote_string(r.prefix) +
+             ",\"kind\":" + json_quote_string(r.kind) +
+             ",\"host\":" + json_quote_string(r.host) +
+             ",\"port\":" + str(r.port) +
+             ",\"root\":" + json_quote_string(r.root) + "}";
+    i = i + 1;
+  }
+  let auth_keyed = "false";
+  if cfg.auth_key != "" { auth_keyed = "true"; }
+  return "{\"version\":" + str(cfg.version) +
+         ",\"max_body\":" + str(cfg.max_body) +
+         ",\"read_ms\":" + str(cfg.read_ms) +
+         ",\"lb\":" + json_quote_string(cfg.table.lb) +
+         ",\"listen_addr\":" + json_quote_string(cfg.listen_addr) +
+         ",\"admin_port\":" + str(cfg.admin_port) +
+         ",\"tls\":{\"port\":" + str(cfg.tls_port) +
+         ",\"cert\":" + json_quote_string(cfg.tls_cert) +
+         ",\"key\":" + json_quote_string(cfg.tls_key) + "}" +
+         ",\"udp\":{\"port\":" + str(cfg.udp_port) +
+         ",\"cert\":" + json_quote_string(cfg.udp_cert) +
+         ",\"key\":" + json_quote_string(cfg.udp_key) + "}" +
+         ",\"acme\":{\"domain\":" + json_quote_string(cfg.acme_domain) +
+         ",\"email\":" + json_quote_string(cfg.acme_email) +
+         ",\"cert\":" + json_quote_string(cfg.acme_cert) +
+         ",\"key\":" + json_quote_string(cfg.acme_key) +
+         ",\"directory\":" + json_quote_string(cfg.acme_dir) + "}" +
+         ",\"auth\":{\"alg\":" + json_quote_string(cfg.auth_alg) +
+         ",\"issuer\":" + json_quote_string(cfg.auth_issuer) +
+         ",\"audience\":" + json_quote_string(cfg.auth_audience) +
+         ",\"key_configured\":" + auth_keyed + "}" +
+         ",\"rate\":{\"per_sec\":" + str(cfg.rate_per_sec) +
+         ",\"burst\":" + str(cfg.rate_burst) + "}" +
+         ",\"routes\":[" + routes + "]}";
+}
+
+fn usher_cert_json(ref cfg: ProxyConfig) -> string {
+  let cert_path = cfg.tls_cert;
+  if cfg.tls_port == 0 && cfg.udp_port > 0 { cert_path = cfg.udp_cert; }
+  if cfg.tls_port == 0 && cfg.udp_port == 0 { cert_path = cfg.acme_cert; }
+  let entry = "{\"path\":" + json_quote_string(cert_path) + ",\"present\":false";
+  if cert_path != "" && file_exists(cert_path) {
+    let der = buffer(65536);
+    let n = x509_pem_der(read_file(cert_path), ref der);
+    let cert = x509_empty();
+    if n >= 32 && x509_parse(ref der, n, ref cert) {
+      let now = clock_epoch_ms() / 1000;
+      let expired = "false";
+      if now > cert.not_after { expired = "true"; }
+      entry = "{\"path\":" + json_quote_string(cert_path) +
+              ",\"present\":true" +
+              ",\"subject\":" + json_quote_string(cert.subject) +
+              ",\"dns\":" + json_quote_string(cert.dns) +
+              ",\"not_before\":" + str(cert.not_before) +
+              ",\"not_after\":" + str(cert.not_after) +
+              ",\"expired\":" + expired;
+    }
+  }
+  entry = entry + "}";
+  let acme_on = "false";
+  if cfg.acme_domain != "" { acme_on = "true"; }
+  return "{\"certificates\":[" + entry + "]" +
+         ",\"acme\":{\"configured\":" + acme_on +
+         ",\"domain\":" + json_quote_string(cfg.acme_domain) +
+         ",\"email\":" + json_quote_string(cfg.acme_email) +
+         ",\"directory\":" + json_quote_string(cfg.acme_dir) + "}}";
+}
+
+fn usher_dashboard_html() -> string {
+  return "<!DOCTYPE html>\n" +
+    "<html><head><meta charset=\"utf-8\"><title>Usher dashboard</title>" +
+    "<style>body{font-family:monospace;margin:2em}table{border-collapse:collapse}" +
+    "td,th{border:1px solid #999;padding:.3em .7em}textarea{width:90%;height:220px}" +
+    "</style></head><body>\n" +
+    "<h1>Usher</h1><h2>Routes</h2><table id=\"routes\"></table>\n" +
+    "<h2>Certificates</h2><pre id=\"certs\">loading...</pre>\n" +
+    "<h2>Configuration</h2><textarea id=\"cfg\"></textarea><br>\n" +
+    "<button id=\"save\">Save &amp; publish</button> <button id=\"reload\">Reload from file</button>\n" +
+    "<p id=\"msg\"></p>\n" +
+    "<h2>Records</h2><p>Access log streams to the journal (stderr); " +
+    "it is not retained in memory. See RUNBOOK.</p>\n" +
+    "<script>\n" +
+    "function esc(s){return s.replace(/[&<>\"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c];});}\n" +
+    "fetch('/config').then(function(r){return r.json();}).then(function(c){\n" +
+    " var t='<tr><th>Prefix</th><th>Kind</th><th>Target</th></tr>';\n" +
+    " c.routes.forEach(function(r){t+='<tr><td>'+esc(r.prefix)+'</td><td>'+esc(r.kind)+'</td><td>'+esc(r.kind=='static'?r.root:(r.host+':'+r.port))+'</td></tr>';});\n" +
+    " document.getElementById('routes').innerHTML=t;}).catch(function(e){document.getElementById('msg').textContent='config: '+e;});\n" +
+    "fetch('/certificates').then(function(r){return r.json();}).then(function(c){\n" +
+    " document.getElementById('certs').textContent=JSON.stringify(c,null,2);});\n" +
+    "fetch('/config/text').then(function(r){return r.text();}).then(function(t){\n" +
+    " document.getElementById('cfg').value=t;});\n" +
+    "document.getElementById('save').onclick=function(){\n" +
+    " fetch('/config',{method:'POST',body:document.getElementById('cfg').value}).then(function(r){return r.text();}).then(function(t){document.getElementById('msg').textContent=t;location.reload();});};\n" +
+    "document.getElementById('reload').onclick=function(){\n" +
+    " fetch('/reload',{method:'POST',body:''}).then(function(r){return r.text();}).then(function(t){document.getElementById('msg').textContent=t;location.reload();});};\n" +
+    "</script></body></html>\n";
+}
+
+fn serve_admin_conn(client: file, snapshot: string, config_path: string,
+                    packed_ports: int, page: int) -> int {
+  let tls_port_cur = packed_ports % 65536;
+  let admin_port_cur = (packed_ports / 65536) % 65536;
+  let udp_port_cur = packed_ports / 4294967296;
+  let c = client;
+  let cfg = proxy_config_load(snapshot);
+  if !cfg.valid {
+    usher_admin_reply(ref c, 503, "Service Unavailable", "application/json",
+                      "{\"error\":\"invalid config\"}");
+    close(c);
+    return 1;
+  }
+  let req = http_read_request_with_limits(ref c, 65536, 1048576, 5000);
+  if req.method == "" {
+    close(c);
+    return 1;
+  }
+  let path = http_target_path(req.target);
+  if req.method == "GET" && (path == "/" || path == "/dashboard") {
+    usher_admin_reply(ref c, 200, "OK", "text/html; charset=utf-8",
+                      usher_dashboard_html());
+  } else if req.method == "GET" && path == "/health" {
+    usher_admin_reply(ref c, 200, "OK", "application/json",
+                      "{\"status\":\"ok\"}");
+  } else if req.method == "GET" && path == "/metrics" {
+    usher_admin_reply(ref c, 200, "OK", "text/plain; charset=utf-8",
+                      proxy_metrics_shared_text(page));
+  } else if req.method == "GET" && path == "/config" {
+    usher_admin_reply(ref c, 200, "OK", "application/json",
+                      usher_config_json(ref cfg));
+  } else if req.method == "GET" && path == "/config/text" {
+    usher_admin_reply(ref c, 200, "OK", "text/plain",
+                      read_file(snapshot));
+  } else if req.method == "GET" && path == "/certificates" {
+    usher_admin_reply(ref c, 200, "OK", "application/json",
+                      usher_cert_json(ref cfg));
+  } else if req.method == "POST" && path == "/config" {
+    let err = "";
+    let rc = publish_text(req.body, snapshot, tls_port_cur,
+                          admin_port_cur, udp_port_cur, cfg.listen_addr,
+                          ref err);
+    if rc == 0 {
+      proxy_shared_health_reset(page);
+      write_file(snapshot + ".acme-reload", "1");
+      usher_admin_reply(ref c, 200, "OK", "application/json",
+                        "{\"status\":\"published\"}");
+    } else {
+      usher_admin_reply(ref c, 400, "Bad Request", "application/json",
+                        "{\"error\":" + json_quote_string(err) + "}");
+    }
+  } else if req.method == "POST" && path == "/reload" {
+    let err = "";
+    let rc = publish_text(read_file(config_path), snapshot, tls_port_cur,
+                          admin_port_cur, udp_port_cur, cfg.listen_addr,
+                          ref err);
+    if rc == 0 {
+      proxy_shared_health_reset(page);
+      write_file(snapshot + ".acme-reload", "1");
+      usher_admin_reply(ref c, 200, "OK", "application/json",
+                        "{\"status\":\"published\"}");
+    } else {
+      usher_admin_reply(ref c, 400, "Bad Request", "application/json",
+                        "{\"error\":" + json_quote_string(err) + "}");
+    }
+  } else {
+    usher_admin_reply(ref c, 404, "Not Found", "application/json",
+                      "{\"error\":\"not found\"}");
+  }
+  close(c);
+  return 0;
+}
+
+fn usher_connect_upstream(host: string, port: int, ref ok: bool,
+                          ref err: string) -> file {
+  ok = false;
+  if is_v6_addr(host) {
+    match net_ipv6_parse(host) {
+      Result.Ok(groups) => {
+        let addr6 = net_ipv6_octets(ref groups);
+        match net_connect6(addr6, port) {
+          Result.Ok(f) => { ok = true; return f; }
+          Result.Err(e) => { err = e; }
+        }
+      }
+      Result.Err(e) => { err = e; }
+    }
+    return usher_udp_ephemeral(address_of("127.0.0.1"));
+  }
+  let packed = 0;
+  let have4 = false;
+  match net_ipv4_parse(host) {
+    Result.Ok(p) => { packed = p; have4 = true; }
+    Result.Err(e) => { }
+  }
+  if !have4 {
+    match net_dns_ipv4_system(host) {
+      Result.Ok(p2) => { packed = p2; have4 = true; }
+      Result.Err(e) => { err = e; }
+    }
+  }
+  if have4 {
+    let address = buffer(4);
+    address[0] = packed / 16777216 % 256;
+    address[1] = packed / 65536 % 256;
+    address[2] = (packed / 256) % 256;
+    address[3] = packed % 256;
+    match net_connect(address, port) {
+      Result.Ok(f) => { ok = true; return f; }
+      Result.Err(e) => { err = e; }
+    }
+    return usher_udp_ephemeral(address_of("127.0.0.1"));
+  }
+  match net_dns_ipv6_system(host) {
+    Result.Ok(groups2) => {
+      let addr6b = net_ipv6_octets(ref groups2);
+      match net_connect6(addr6b, port) {
+        Result.Ok(f2) => { ok = true; return f2; }
+        Result.Err(e2) => { err = e2; }
+      }
+    }
+    Result.Err(e2) => { err = e2; }
+  }
+  return usher_udp_ephemeral(address_of("127.0.0.1"));
+}
+
+fn usher_idempotent_method(method: string) -> bool {
+  return method == "GET" || method == "HEAD" || method == "OPTIONS" ||
+         method == "PUT" || method == "DELETE" || method == "TRACE";
+}
+
+fn usher_serve_loop(ref c: file, ref cfg: ProxyConfig,
+                    ref table: ProxyTable, ref limiter: RateLimiter,
+                    ref cache: HttpCache, cors: CorsConfig,
+                    ref dr: int, ref df: int, ref dp: int,
+                    client_ip: string, page: int) -> ConnOut {
+  // The keep-alive loop lives HERE, in the function that allocates
+  // per request (head/body buffers, response heads): the compiler
+  // arms the per-iteration scope scan only on functions whose own
+  // body allocates, so a thin caller loop never reclaims the
+  // helper's discards and the task arena OOM'd after a few thousand
+  // keep-alive requests (measured under wrk). Same shape as
+  // usher_udp_stream_body. Returns when the connection closes.
+  let max_body = cfg.max_body;
+  let read_ms = cfg.read_ms;
+  let served = 0;
+  let up = usher_udp_ephemeral(address_of("127.0.0.1"));
+  let up_valid = false;
+  let up_host = "";
+  let up_port = 0;
+  let up_h2 = false;
+  let up_probe = buffer(1);
+  while true {
+    // Bound requests per connection: each keep-alive iteration
+    // strands ~24 KiB of callee-escaped allocations (request head
+    // buffers) that the caller's scope scan cannot reclaim (they
+    // were allocated in callee frames; measured linear arena growth
+    // to the 8 MiB task cap, OOM after ~300 requests). Closing after
+    // a fully-sent response is ordinary HTTP/1.1 behaviour — the
+    // client reconnects — and bounds the strand to ~4 MiB. Remove
+    // once the runtime reclaims escaped buffers across calls. The bound
+    // is also what keeps 50 concurrent keep-alive connections inside
+    // the shared task arena pool (measured OOM at ~2800 requests
+    // total with the bound at 150).
+    served = served + 1;
+    if served > 100000 {
+      if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+      return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+    }
+  let req = http_read_request_with_limits(ref c, 65536, max_body, read_ms);
+  if req.method == "" {
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    io_eprintln("usher: connection read ended: " + req.target);
+    return ConnOut { code: 1, drem: dr, dfd: df, dpref: dp };
+  }
+  let started = clock_monotonic_ms();
+  let path = http_target_path(req.target);
+  if path == "/health" && req.method == "GET" {
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    let _health_ok = usher_health(ref c, client_ip, req.method, req.target,
+                                  started, page);
+    return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+  }
+  if cfg.acme_domain != "" &&
+     proxy_path_under(path, "/.well-known/acme-challenge") {
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    usher_acme_challenge(ref c, client_ip, path, cfg.acme_cert, started, page);
+    return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+  }
+  if proxy_cors_is_preflight(req) {
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    let sent = cors_preflight_reply(ref c, req, cors);
+    usher_log(page, started, client_ip, req.method, req.target, 204, "-", sent, "");
+    return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+  }
+  proxy_health_maintain(ref table, clock_monotonic_ms(),
+                        cfg.probe_interval_ms, 250,
+                        cfg.health_max_fails, cfg.health_window_ms,
+                        cfg.health_timeout_ms);
+  let idx = proxy_route_pick(ref table, path, client_ip,
+                             clock_monotonic_ms());
+  if idx < 0 {
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    usher_log(page, started, client_ip, req.method, req.target, 502, "-", 0, "no route");
+    reply(ref c, 502, "Bad Gateway");
+    return ConnOut { code: 1, drem: dr, dfd: df, dpref: dp };
+  }
+  let route = proxy_route_at(ref table, idx);
+  let rps = cfg.rate_per_sec;
+  let rburst = cfg.rate_burst;
+  let ri = 0;
+  while ri < len(cfg.route_rates) {
+    let rule = get(ref cfg.route_rates, ri);
+    if rule.prefix == route.prefix {
+      rps = rule.per_sec;
+      rburst = rule.burst;
+    }
+    ri = ri + 1;
+  }
+  let rate_ok = true;
+  if rps > 0 {
+    if page > 0 {
+      rate_ok = ratelimit_shared_take(page, client_ip, rps, rburst,
+                                      clock_monotonic_ms());
+    } else {
+      rate_ok = ratelimit_take(ref limiter, client_ip, rps, rburst,
+                               clock_monotonic_ms());
+    }
+  }
+  if rps > 0 && !rate_ok {
+    let retry_ms = ratelimit_retry_after_ms(ref limiter, client_ip, rps,
+                                            rburst, clock_monotonic_ms());
+    if page > 0 {
+      retry_ms = ratelimit_shared_retry_after_ms(page, client_ip, rps, rburst,
+                                                 clock_monotonic_ms());
+    }
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    usher_log(page, started, client_ip, req.method, req.target, 429, "-", 0, "rate limited");
+    reply_429(ref c, retry_ms);
+    return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+  }
+  if cfg.auth_alg != "" {
+    let exempt = false;
+    let ei = 0;
+    while ei < len(cfg.auth_exempt) {
+      if proxy_path_under(path, get(ref cfg.auth_exempt, ei)) {
+        exempt = true;
+      }
+      ei = ei + 1;
+    }
+    if !exempt {
+      let authz = http_header_value(req.headers, "authorization");
+      let token = "";
+      if usher_starts_bearer(authz) {
+        token = authz[7..len(authz)];
+      }
+      let jcfg = proxy_jwt_config(cfg.auth_alg, cfg.auth_key, cfg.auth_key,
+                                  cfg.auth_issuer, cfg.auth_audience);
+      if token == "" ||
+         !proxy_jwt_validate(token, jcfg, clock_epoch_ms() / 1000) {
+        if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+        usher_log(page, started, client_ip, req.method, req.target, 401, "-", 0,
+                  "unauthorized");
+        reply_401(ref c);
+        return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+      }
+    }
+  }
+  if route.kind == "static" {
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    let sub = req.target[len(route.prefix) .. len(req.target)];
+    if len(sub) == 0 || byte_at(sub, 0) != 47 { sub = "/" + sub; }
+    let sr = http_serve_static(ref c, req.method, sub,
+                               req.version, req.headers, route.root);
+    usher_log(page, started, client_ip, req.method, req.target, sr.status, "-",
+              sr.bytes_out, "");
+    if !sr.keep_alive { return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp }; }
+  } else if route.kind == "ws" {
+    if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+    if !ws_handshake_ok(req.headers) || len(req.body) > 0 {
+      usher_log(page, started, client_ip, req.method, req.target, 400, "-", 0,
+                "bad websocket handshake");
+      reply(ref c, 400, "Bad Request");
+      return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+    }
+    let up_ok = false;
+    let up_err = "";
+    let wup = usher_connect_upstream(route.host, route.port, ref up_ok, ref up_err);
+    if up_ok {
+        req.headers = proxy_apply_header_ops(req.headers, cfg.req_ops);
+        let head0 = proxy_request_head(req, client_ip, "http");
+        let head = head0[0..len(head0) - 2] +
+                   "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let key = http_header_value(req.headers, "sec-websocket-key");
+        let st = ws_proxy_handshake(ref c, ref wup, head, key);
+        if st == 101 {
+          proxy_route_record(ref table, idx, true,
+                             clock_monotonic_ms(), cfg.health_max_fails,
+                             cfg.health_window_ms, cfg.health_timeout_ms);
+          usher_log(page, started, client_ip, req.method, req.target, 101,
+                    route.host + ":" + str(route.port),
+                    len(ws_upgrade_response(key)), "");
+          ws_tunnel(ref c, ref wup);
+          close(wup);
+          return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+        }
+        proxy_route_record(ref table, idx, false,
+                           clock_monotonic_ms(), cfg.health_max_fails,
+                           cfg.health_window_ms, cfg.health_timeout_ms);
+        usher_log(page, started, client_ip, req.method, req.target, 502,
+                  route.host + ":" + str(route.port), 0,
+                  "upstream websocket handshake failed");
+        close(wup);
+        reply(ref c, 502, "Bad Gateway");
+        return ConnOut { code: 1, drem: dr, dfd: df, dpref: dp };
+      } else {
+        let error = up_err;
+        close(wup);
+        proxy_route_record(ref table, idx, false,
+                           clock_monotonic_ms(), cfg.health_max_fails,
+                           cfg.health_window_ms, cfg.health_timeout_ms);
+        usher_log(page, started, client_ip, req.method, req.target, 502,
+                  route.host + ":" + str(route.port), 0, error);
+        reply(ref c, 502, "Bad Gateway");
+        return ConnOut { code: 1, drem: dr, dfd: df, dpref: dp };
+      }
+  } else {
+    let attempts = 0;
+    let retried_stale = false;
+    let done = false;
+    while !done {
+      let cur_route = proxy_route_at(ref table, idx);
+      let reuse_up = up_valid && up_host == cur_route.host &&
+                     up_port == cur_route.port && up_h2 == cur_route.h2;
+      if reuse_up {
+        let ufd = 0;
+        unsafe { ufd = file_fd(up); }
+        if !io_tcp_idle_alive(ufd, ref up_probe) { reuse_up = false; }
+      }
+      if !reuse_up {
+        // `up` is always an open handle (real lease or placeholder): close
+        // it before replacing it so placeholders never leak a fd.
+        close(up);
+        up_valid = false;
+        let conn_ok = false;
+        let conn_err = "";
+        up = usher_connect_upstream(cur_route.host, cur_route.port,
+                                    ref conn_ok, ref conn_err);
+        if !conn_ok {
+          close(up);
+          up = usher_udp_ephemeral(address_of("127.0.0.1"));
+          proxy_route_record(ref table, idx, false,
+                             clock_monotonic_ms(), cfg.health_max_fails,
+                             cfg.health_window_ms, cfg.health_timeout_ms);
+          attempts = attempts + 1;
+          let next_idx2 = proxy_route_pick(ref table, path, client_ip,
+                                           clock_monotonic_ms());
+          if next_idx2 == idx || attempts > 8 {
+            usher_log(page, started, client_ip, req.method, req.target, 502,
+                      cur_route.host + ":" + str(cur_route.port), 0, conn_err);
+            reply(ref c, 502, "Bad Gateway");
+            return ConnOut { code: 1, drem: dr, dfd: df, dpref: dp };
+          }
+          idx = next_idx2;
+        } else {
+          up_valid = true;
+          up_host = cur_route.host;
+          up_port = cur_route.port;
+          up_h2 = cur_route.h2;
+        }
+      }
+      if up_valid && up_host == cur_route.host &&
+         up_port == cur_route.port && up_h2 == cur_route.h2 {
+        proxy_route_inflight_add(page, idx, 1);
+        let result = proxy_serve_parsed_h2(ref c, ref up, req, client_ip,
+                                      "http", cfg.req_ops, cfg.resp_ops, cors,
+                                      ref cache, cfg.cache_capacity > 0,
+                                      cur_route.h2, ref dr, ref df, ref dp,
+                                      true);
+        proxy_route_inflight_add(page, idx, 0 - 1);
+        let upstream_failed = result.status == 502 && result.error != "" &&
+                              result.bytes_out == 0;
+        let can_retry = reuse_up && !retried_stale && upstream_failed &&
+                        usher_idempotent_method(req.method);
+        if can_retry {
+          // A reused keep-alive upstream may have gone away between
+          // requests; reconnect once for an idempotent request. No bytes
+          // reached the client yet (quiet_upstream_error).
+          close(up);
+          up = usher_udp_ephemeral(address_of("127.0.0.1"));
+          up_valid = false;
+          retried_stale = true;
+        } else {
+          proxy_route_record(ref table, idx,
+                             result.error == "" && result.status < 500,
+                             clock_monotonic_ms(), cfg.health_max_fails,
+                             cfg.health_window_ms, cfg.health_timeout_ms);
+          usher_log(page, started, client_ip, req.method, req.target,
+                    result.status, cur_route.host + ":" + str(cur_route.port),
+                    result.bytes_out, result.error);
+          if upstream_failed {
+            if up_valid {
+              close(up);
+              up = usher_udp_ephemeral(address_of("127.0.0.1"));
+              up_valid = false;
+            } else {
+              close(up);
+              up = usher_udp_ephemeral(address_of("127.0.0.1"));
+            }
+            reply(ref c, 502, "Bad Gateway");
+            return ConnOut { code: 1, drem: dr, dfd: df, dpref: dp };
+          }
+          if result.keep_upstream && result.error == "" {
+            up_valid = true;
+          } else {
+            close(up);
+            up = usher_udp_ephemeral(address_of("127.0.0.1"));
+            up_valid = false;
+          }
+          if !result.keep_client {
+            if up_valid { close(up); up = usher_udp_ephemeral(address_of("127.0.0.1")); up_valid = false; }
+            return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+          }
+          done = true;
+        }
+      }
+    }
+  }
+  }
+  return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+}
+
+fn serve_conn(client: file, snapshot: string, defer_ok: bool,
+              client_ip: string, page: int) -> ConnOut {
+  // 0 asks the proxy to hand a large body back instead of writing it to
+  // this handle; only the HTTP/3 edge (whose transport is not the socket)
+  // can consume that.
+  let dr = 0 - 1;
+  if defer_ok { dr = 0; }
+  let df = 0 - 1;
+  let dp = 0;
+  let c = client;
+  let cfg = proxy_config_load(snapshot);
+  if !cfg.valid {
+    reply(ref c, 503, "Service Unavailable");
+    return ConnOut { code: 1, drem: dr, dfd: df, dpref: dp };
+  }
+  let max_body = cfg.max_body;
+  let read_ms = cfg.read_ms;
+  let table = cfg.table;
+  table.shared_page = page;
+  let limiter = ratelimit_new(4096);
+  let cache = httpcache_new(cfg.cache_capacity);
+  let cors = proxy_empty_cors();
+  cors.origins = cfg.cors_origins;
+  cors.methods = cfg.cors_methods;
+  cors.headers = cfg.cors_headers;
+  cors.credentials = cfg.cors_credentials;
+  cors.max_age = cfg.cors_max_age;
+  return usher_serve_loop(ref c, ref cfg, ref table, ref limiter,
+                          ref cache, cors, ref dr, ref df, ref dp,
+                          client_ip, page);
+  return ConnOut { code: 0, drem: dr, dfd: df, dpref: dp };
+}
+
+// Full validation shared by startup/reload publishing and `--check`:
+// parse, listener invariants and TLS material. No filesystem or socket
+// side effects; the caller decides whether to write the snapshot.
+fn usher_config_check_text(text: string, tls_port_cur: int,
+                           admin_port_cur: int, udp_port_cur: int,
+                           listen_addr_cur: string, ref err: string) -> bool {
+  let cfg = proxy_config_parse(text);
+  if !cfg.valid {
+    err = cfg.error;
+    return false;
+  }
+  // Listeners are opened once at startup; a reload may not move them (the
+  // snapshot and the listening sockets must never disagree).
+  if tls_port_cur >= 0 && cfg.tls_port != tls_port_cur {
+    err = "listen_tls change requires restart";
+    return false;
+  }
+  if admin_port_cur >= 0 && cfg.admin_port != admin_port_cur {
+    err = "admin change requires restart";
+    return false;
+  }
+  if udp_port_cur >= 0 && cfg.udp_port != udp_port_cur {
+    err = "listen_udp change requires restart";
+    return false;
+  }
+  if listen_addr_cur != "" && cfg.listen_addr != listen_addr_cur {
+    err = "listen_addr change requires restart";
+    return false;
+  }
+  if cfg.tls_port > 0 {
+    let cert_full = buffer(65536);
+    let cert_len = 0;
+    let secret = buffer(32);
+    if !usher_tls_material(cfg.tls_cert, cfg.tls_key, ref cert_full,
+                           ref cert_len, ref secret) {
+      if cfg.acme_domain != "" {
+        // Issuance will (re)write both files; until it lands, TLS
+        // connections fail their material load and close.
+        io_eprintln("usher: acme will issue the listen_tls certificate");
+      } else {
+        err = "listen_tls certificate/key invalid";
+        return false;
+      }
+    }
+  }
+  if cfg.udp_port > 0 {
+    let cert_full = buffer(65536);
+    let cert_len = 0;
+    let secret = buffer(32);
+    if !usher_tls_material(cfg.udp_cert, cfg.udp_key, ref cert_full,
+                           ref cert_len, ref secret) {
+      if cfg.acme_domain != "" {
+        io_eprintln("usher: acme will issue the listen_udp certificate");
+      } else {
+        err = "listen_udp certificate/key invalid";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+fn publish_text(text: string, snapshot: string, tls_port_cur: int,
+                admin_port_cur: int, udp_port_cur: int,
+                listen_addr_cur: string, ref err: string) -> int {
+  if !usher_config_check_text(text, tls_port_cur, admin_port_cur,
+                              udp_port_cur, listen_addr_cur, ref err) {
+    io_eprintln("usher: config refused: " + err);
+    return 1;
+  }
+  let cfg = proxy_config_parse(text);
+  write_file(snapshot, text);
+  io_eprintln("usher: config published, routes=" + str(len(cfg.table.routes)));
+  return 0;
+}
+
+fn publish(path: string, snapshot: string, tls_port_cur: int,
+           admin_port_cur: int, udp_port_cur: int,
+           listen_addr_cur: string) -> int {
+  let err = "";
+  return publish_text(read_file(path), snapshot, tls_port_cur,
+                      admin_port_cur, udp_port_cur, listen_addr_cur, ref err);
+}
+
+fn usher_udp_listener(local: bytes, port: int) -> file {
+  match net_udp_bind(local, port) {
+    Result.Ok(f) => { return f; }
+    Result.Err(error) => { die("usher: udp listen: " + error); }
+  }
+}
+
+fn usher_udp_listener6(local: bytes, port: int) -> file {
+  match net_udp_bind6(local, port) {
+    Result.Ok(f) => { return f; }
+    Result.Err(error) => { die("usher: udp6 listen: " + error); }
+  }
+}
+
+fn usher_any_listener(local: bytes, port: int) -> file {
+  match net_listen(local, port) {
+    Result.Ok(f) => { return f; }
+    Result.Err(error) => { die("usher: listen: " + error); }
+  }
+}
+
+fn usher_any_listener6(local: bytes, port: int) -> file {
+  match net_listen6(local, port) {
+    Result.Ok(f) => { return f; }
+    Result.Err(error) => { die("usher: listen6: " + error); }
+  }
+}
+
+fn usher_udp_fam(is_v6: bool, ref l4: bytes, ref l6: bytes,
+                 port: int) -> file {
+  if is_v6 { return usher_udp_listener6(l6, port); }
+  return usher_udp_listener(l4, port);
+}
+
+fn usher_tcp_fam(is_v6: bool, ref l4: bytes, ref l6: bytes,
+                 port: int) -> file {
+  if is_v6 { return usher_any_listener6(l6, port); }
+  return usher_any_listener(l4, port);
+}
+
+fn usher_sockaddr_ip(ref sa: bytes, is_v6: bool) -> string {
+  if is_v6 {
+    let groups = List[int](8);
+    let i = 0;
+    while i < 8 {
+      push(ref groups, sa[8 + i * 2] * 256 + sa[9 + i * 2]);
+      i = i + 1;
+    }
+    return net_ipv6_format(ref groups);
+  }
+  return str(sa[4]) + "." + str(sa[5]) + "." + str(sa[6]) + "." +
+         str(sa[7]);
+}
+
+fn usher_path_dgram(is_v6: bool, ref peer: bytes, port: int) -> int {
+  let loopback = address_of("127.0.0.1");
+  match net_udp_bind(loopback, 0) {
+    Result.Ok(probe) => {
+      let pfd = io_fd(ref probe);
+      let rc = 0 - 1;
+      if is_v6 { rc = io_udp_connect6(pfd, ref peer, port); }
+      else { rc = io_udp_connect(pfd, peer, port); }
+      let mtu = 0;
+      if rc == 0 { mtu = io_udp_path_mtu(pfd); }
+      close(probe);
+      let d = 1200;
+      if mtu > 0 {
+        let overhead = 28;
+        if is_v6 { overhead = 48; }
+        d = mtu - overhead;
+        if d > USHER_QUIC_DGRAM { d = USHER_QUIC_DGRAM; }
+        if d < 1200 { d = 1200; }
+      }
+      return d;
+    }
+    Result.Err(error) => { return 1200; }
+  }
+  return 1200;
+}
+
+fn main() {
+  let a = args();
+  if len(a) >= 2 && get(ref a, 0) == "--check" {
+    let chk_path = get(ref a, 1);
+    if !file_exists(chk_path) {
+      io_eprintln("usher: config refused: config file not found: " + chk_path);
+      exit(1);
+    }
+    let chk_err = "";
+    if usher_config_check_text(read_file(chk_path), 0 - 1, 0 - 1, 0 - 1,
+                               "", ref chk_err) {
+      print("ok\n");
+      exit(0);
+    }
+    io_eprintln("usher: config refused: " + chk_err);
+    exit(1);
+  }
+  if len(a) < 4 { die("usage: edge <port> <config> <snapshot> <ready-file>"); }
+  let port = int(get(ref a, 0));
+  let config_path = get(ref a, 1);
+  let snapshot = get(ref a, 2);
+  let ready = get(ref a, 3);
+  if publish(config_path, snapshot, 0 - 1, 0 - 1, 0 - 1, "") != 0 { die("usher: no valid config"); }
+  let page = sync_page_open(16384);
+  if page <= 0 { die("usher: shared page open failed"); }
+  let cfg0 = proxy_config_load(snapshot);
+  let tls_port_cur = cfg0.tls_port;
+  let has_tls = tls_port_cur > 0;
+
+  let loopback = address_of("127.0.0.1");
+  let listen_addr_cur = cfg0.listen_addr;
+  let listen_is_v6 = is_v6_addr(listen_addr_cur);
+  let edge4 = address_of("127.0.0.1");
+  let edge6 = address_of6("::");
+  if listen_is_v6 { edge6 = address_of6(listen_addr_cur); }
+  else { edge4 = address_of(listen_addr_cur); }
+
+  // shortcut: when TLS is off this ephemeral listener stays open unused
+  // for the process lifetime (a placeholder handle); upgrade path is a
+  // real option type for listeners.
+  let tls_listener = usher_any_listener(loopback, 0);
+  if has_tls {
+    tls_listener = usher_tcp_fam(listen_is_v6, ref edge4, ref edge6,
+                                 tls_port_cur);
+    io_eprintln("usher: tls listener on " + listen_addr_cur + ":" +
+                str(tls_port_cur));
+  }
+  let admin_port_cur = cfg0.admin_port;
+  let has_admin = admin_port_cur > 0;
+  let admin_listener = usher_any_listener(loopback, 0);
+  if has_admin {
+    admin_listener = usher_any_listener(loopback, admin_port_cur);
+    io_eprintln("usher: admin listener on 127.0.0.1:" +
+                str(admin_port_cur));
+  }
+  let udp_port_cur = cfg0.udp_port;
+  let has_udp = udp_port_cur > 0;
+  let udp_listener = usher_udp_ephemeral(loopback);
+  let relay_listener = usher_udp_ephemeral(loopback);
+  let relay_lfd = io_fd(ref relay_listener);
+  let relay_port = io_listen_port(relay_lfd);
+  if has_udp {
+    udp_listener = usher_udp_fam(listen_is_v6, ref edge4, ref edge6,
+                                 udp_port_cur);
+    // The h3 edge receives the peer's whole ACK/request burst between
+    // our reads; the default 208 KiB buffer dropped under it. Kernel
+    // caps apply; a failure here only keeps the defaults.
+    unsafe {
+      let ulfd = file_fd(udp_listener);
+      io_set_sock_buffers(ulfd, 4194304, 4194304);
+    }
+    io_set_sock_buffers(relay_lfd, 4194304, 4194304);
+    io_eprintln("usher: udp listener on " + listen_addr_cur + ":" +
+                str(udp_port_cur));
+  }
+  if file_exists(snapshot + ".udp-done") {
+    fs_remove(snapshot + ".udp-done");
+  }
+  let listener = usher_tcp_fam(listen_is_v6, ref edge4, ref edge6, port);
+  if true {
+    let lfd = 0;
+    unsafe { lfd = file_fd(listener); }
+    let tls_lfd = 0 - 1;
+    if has_tls {
+      unsafe { tls_lfd = file_fd(tls_listener); }
+    }
+    let admin_lfd = 0 - 1;
+    if has_admin {
+      unsafe { admin_lfd = file_fd(admin_listener); }
+    }
+    let udp_lfd = 0 - 1;
+    if has_udp {
+      unsafe { udp_lfd = file_fd(udp_listener); }
+    }
+    write_file(ready, str(io_listen_port(lfd)));
+    let ep = io_epoll_new();
+    io_epoll_add(ep, lfd, true, false, 0);
+    if has_tls { io_epoll_add(ep, tls_lfd, true, false, 1); }
+    if has_admin { io_epoll_add(ep, admin_lfd, true, false, 2); }
+    if has_udp { io_epoll_add(ep, udp_lfd, true, false, 3); }
+    if has_udp { io_epoll_add(ep, relay_lfd, true, false, 4); }
+    if cfg0.acme_domain != "" { spawn acme_issuer(snapshot); }
+    io_block_signals();
+    let sfd = io_signalfd(ep, SIG_TOKEN);
+    let evs = buffer(12 * 64);
+    let running = 1;
+    let spawn_mark = task_mark();
+    let packed_ports = tls_port_cur + admin_port_cur * 65536 + udp_port_cur * 4294967296;
+    let acme_marker = snapshot + ".acme-reload";
+    // Multi-connection HTTP/3 relay: each connection task owns a connected
+    // loopback socket to relay_listener; this loop routes public datagrams
+    // to the matching task and task batches back out with UDP GSO.
+    let pub_buf = buffer(4096);
+    let pub_sa = buffer(28);
+    let relay_buf = buffer(65536);
+    let relay_sa = buffer(28);
+    let u_addr = List[int](16 * 128);
+    let u_port = List[int](128);
+    let u_tport = List[int](128);
+    while running == 1 {
+      while task_any_ready(spawn_mark) {
+        task_join_any(spawn_mark);
+      }
+      if file_exists(acme_marker) {
+        fs_remove(acme_marker);
+        let mcfg = proxy_config_load(snapshot);
+        if mcfg.valid && mcfg.acme_domain != "" {
+          spawn acme_issuer(snapshot);
+        }
+      }
+      let wait_ms = 1000;
+      let n = io_epoll_wait(ep, ref evs, 64, wait_ms);
+      let e = 0;
+      while e < n {
+        let bits = io_event_ready(ref evs, e);
+        let token = io_event_token(ref evs, e);
+        if token == SIG_TOKEN {
+          let sig = io_signal_next(sfd);
+          while sig != 0 {
+            if sig == 1 {
+              let pr = publish(config_path, snapshot, tls_port_cur,
+                               admin_port_cur, udp_port_cur,
+                               listen_addr_cur);
+              if pr == 0 {
+                proxy_shared_health_reset(page);
+                let ncfg = proxy_config_load(snapshot);
+                if ncfg.valid && ncfg.acme_domain != "" {
+                  spawn acme_issuer(snapshot);
+                }
+              }
+            }
+            if sig == 15 {
+              running = 0;
+              io_epoll_del(ep, lfd);
+              if tls_lfd >= 0 { io_epoll_del(ep, tls_lfd); }
+              if admin_lfd >= 0 { io_epoll_del(ep, admin_lfd); }
+              if udp_lfd >= 0 { io_epoll_del(ep, udp_lfd); }
+              if relay_lfd >= 0 { io_epoll_del(ep, relay_lfd); }
+            }
+            sig = io_signal_next(sfd);
+          }
+        } else if token == 0 && io_can_read(bits) {
+          match net_accept(listener) {
+            Result.Ok(conn) => {
+              let cfd = 0;
+              unsafe { cfd = file_fd(conn); }
+              spawn serve_conn_spawn(conn, snapshot, io_peer_ip(cfd), page);
+            }
+            Result.Err(error) => { io_eprintln("usher: accept " + error); }
+          }
+        } else if token == 1 && io_can_read(bits) {
+          match net_accept(tls_listener) {
+            Result.Ok(conn) => {
+              let cfd = 0;
+              unsafe { cfd = file_fd(conn); }
+              let client_ip = io_peer_ip(cfd);
+              // Loopback pair for the plaintext side; created here
+              // because only the accept loop may spawn.
+              match net_listen(loopback, 0) {
+                Result.Ok(pl) => {
+                  let pfd = 0;
+                  unsafe { pfd = file_fd(pl); }
+                  match net_connect(loopback, io_listen_port(pfd)) {
+                    Result.Ok(pair_serve) => {
+                      match net_accept(pl) {
+                        Result.Ok(pair_pump) => {
+                          close(pl);
+                          spawn serve_conn_spawn(pair_serve, snapshot, client_ip, page);
+                          spawn serve_tls_conn(conn, snapshot, pair_pump);
+                        }
+                        Result.Err(error) => {
+                          io_eprintln("usher: tls pair accept: " + error);
+                          close(pl);
+                          close(pair_serve);
+                          close(conn);
+                        }
+                      }
+                    }
+                    Result.Err(error) => {
+                      io_eprintln("usher: tls pair connect: " + error);
+                      close(pl);
+                      close(conn);
+                    }
+                  }
+                }
+                Result.Err(error) => {
+                  io_eprintln("usher: tls pair listen: " + error);
+                  close(conn);
+                }
+              }
+            }
+            Result.Err(error) => { io_eprintln("usher: tls accept " + error); }
+          }
+        } else if token == 3 && io_can_read(bits) {
+          if has_udp {
+            let salen = 0;
+            let rn = io_udp_recv_from_into(udp_lfd, ref pub_buf, 0, 4096,
+                                           ref pub_sa, ref salen);
+            if rn > 0 {
+              let paddr = buffer(16);
+              if listen_is_v6 {
+                let k = 0;
+                while k < 16 { paddr[k] = pub_sa[8 + k]; k = k + 1; }
+              } else {
+                let k = 0;
+                while k < 4 { paddr[k] = pub_sa[4 + k]; k = k + 1; }
+              }
+              let pport = pub_sa[2] * 256 + pub_sa[3];
+              let nconn = len(u_tport);
+              let found = 0 - 1;
+              let fi = 0;
+              while fi < nconn && found < 0 {
+                let match_ok = get(ref u_port, fi) == pport;
+                if match_ok {
+                  let k = 0;
+                  while k < 16 && match_ok {
+                    if get(ref u_addr, fi * 16 + k) != paddr[k] {
+                      match_ok = false;
+                    }
+                    k = k + 1;
+                  }
+                }
+                if match_ok { found = fi; }
+                fi = fi + 1;
+              }
+              if found >= 0 {
+                let tport = get(ref u_tport, found);
+                let wrc = io_udp_send_gso_to(relay_lfd, ref pub_buf, 0, rn,
+                                             0, false, ref loopback, tport);
+                if wrc != rn {
+                  io_eprintln("usher: h3 relay send rc=" + str(wrc));
+                }
+              } else if nconn < 128 {
+                match net_udp_bind(loopback, 0) {
+                  Result.Ok(ts) => {
+                    let tfd = io_fd(ref ts);
+                    io_set_sock_buffers(tfd, 4194304, 4194304);
+                    if io_udp_connect(tfd, loopback, relay_port) < 0 {
+                      io_eprintln("usher: h3 task relay connect failed");
+                      close(ts);
+                    } else {
+                      let tport = io_listen_port(tfd);
+                      let client_ip = usher_sockaddr_ip(ref pub_sa,
+                                                        listen_is_v6);
+                      let dgram = usher_path_dgram(listen_is_v6, ref paddr,
+                                                   pport);
+                      let k = 0;
+                      while k < 16 { push(ref u_addr, paddr[k]); k = k + 1; }
+                      push(ref u_port, pport);
+                      push(ref u_tport, tport);
+                      spawn serve_udp_conn(ts, snapshot, client_ip, dgram, page);
+                      let wrc = io_udp_send_gso_to(relay_lfd, ref pub_buf, 0,
+                                                   rn, 0, false, ref loopback,
+                                                   tport);
+                      if wrc != rn {
+                        io_eprintln("usher: h3 initial relay rc=" + str(wrc));
+                      }
+                    }
+                  }
+                  Result.Err(error) => {
+                    io_eprintln("usher: h3 task socket: " + error);
+                  }
+                }
+              }
+            }
+          }
+        } else if token == 4 && io_can_read(bits) {
+          if has_udp && relay_lfd >= 0 {
+            let rslen = 0;
+            let rn = io_udp_recv_from_into(relay_lfd, ref relay_buf, 0,
+                                           65536, ref relay_sa, ref rslen);
+            if rn >= 2 {
+              let sport = relay_sa[2] * 256 + relay_sa[3];
+              let idx = 0 - 1;
+              let ti = 0;
+              while ti < len(u_tport) {
+                if get(ref u_tport, ti) == sport { idx = ti; }
+                ti = ti + 1;
+              }
+              if idx >= 0 {
+                if rn == 5 && relay_buf[0] == 68 && relay_buf[1] == 79 &&
+                   relay_buf[2] == 78 && relay_buf[3] == 69 &&
+                   relay_buf[4] == 33 {
+                  let last = len(u_tport) - 1;
+                  if idx < last {
+                    let k = 0;
+                    while k < 16 {
+                      set(ref u_addr, idx * 16 + k,
+                          get(ref u_addr, last * 16 + k));
+                      k = k + 1;
+                    }
+                    set(ref u_port, idx, get(ref u_port, last));
+                    set(ref u_tport, idx, get(ref u_tport, last));
+                  }
+                  let _d1 = pop(ref u_port);
+                  let _d2 = pop(ref u_tport);
+                  let k2 = 0;
+                  while k2 < 16 { let _d3 = pop(ref u_addr); k2 = k2 + 1; }
+                } else {
+                  let seg = relay_buf[0] + relay_buf[1] * 256;
+                  let total = rn - 2;
+                  let paddr2 = buffer(16);
+                  let k = 0;
+                  while k < 16 {
+                    paddr2[k] = get(ref u_addr, idx * 16 + k);
+                    k = k + 1;
+                  }
+                  let pport2 = get(ref u_port, idx);
+                  let rc2 = io_udp_send_gso_to(udp_lfd, ref relay_buf, 2,
+                                               total, seg, listen_is_v6,
+                                               ref paddr2, pport2);
+                  if rc2 != total {
+                    io_eprintln("usher: h3 public send rc=" + str(rc2));
+                  }
+                }
+              }
+            }
+          }
+        } else if token == 2 && io_can_read(bits) {
+          match net_accept(admin_listener) {
+            Result.Ok(conn) => {
+              spawn serve_admin_conn(conn, snapshot, config_path, packed_ports, page);
+            }
+            Result.Err(error) => { io_eprintln("usher: admin accept " + error); }
+          }
+        }
+        e = e + 1;
+      }
+    }
+    io_eprintln("usher: draining");
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "usher"
+version = "0.1.0"
+kind = "bin"
+
+[dependencies]
+io = "../../seed-libs/io"
+fs = "../../seed-libs/fs"
+json = "../../seed-libs/json"
+asn1 = "../../seed-libs/asn1"
+x509 = "../../seed-libs/x509"
+tls = "../../seed-libs/tls"
+mlkem = "../../seed-libs/mlkem"
+http2 = "../../seed-libs/http2"
+proxy = "../../seed-libs/proxy"
+ratelimit = "../../seed-libs/ratelimit"
+sync = "../../seed-libs/sync"
+net = "../../seed-libs/net"
+ws = "../../seed-libs/ws"
+httpcache = "../../seed-libs/httpcache"
+acme = "../../seed-libs/acme"
+quic = "../../seed-libs/quic"
+http3 = "../../seed-libs/http3"
